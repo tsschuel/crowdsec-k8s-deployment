@@ -143,6 +143,21 @@ crowdsec:
   lapi:
     enabled: true
     replicas: 1
+    # -- LAPI keeps its SQLite database (decisions, registered bouncer keys) and config on PVCs.
+    #    storageClassName "" uses the cluster default StorageClass. If the cluster has none, the
+    #    pod stays Pending ("unbound immediate PersistentVolumeClaims"): set a class that exists
+    #    (kubectl get storageclass). "-" forces no class (static PVs only).
+    #    A PVC's class cannot change after creation; delete the PVCs before changing it.
+    #    enabled: false uses emptyDir instead (state is lost on restart).
+    persistentVolume:
+      data:
+        enabled: true
+        storageClassName: ""
+        size: 1Gi
+      config:
+        enabled: true
+        storageClassName: ""
+        size: 100Mi
     env:
       - name: DISABLE_AGENT
         value: "true"

@@ -11,7 +11,7 @@
 -include versions.env
 export
 
-version   ?= 0.1.0
+version   ?= 0.1.1
 repo      ?= harbor.monitor.c8y.io/test1
 helmrepo  ?= harbor.monitor.c8y.io/charts
 PLATFORMS ?= linux/amd64,linux/arm64

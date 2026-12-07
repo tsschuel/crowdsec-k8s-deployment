@@ -36,7 +36,7 @@ docker login harbor.monitor.c8y.io
 helm registry login harbor.monitor.c8y.io
 
 make help                 # list targets
-make release version=0.1.0
+make release version=0.1.1
 ```
 
 `make release` lints the chart, pushes multi-arch images, and pushes the chart as an OCI artifact.
@@ -130,6 +130,11 @@ imagePullSecrets: [{name: harbor-pull}]
 crowdsec:
   image:
     pullSecrets: [{name: harbor-pull}]
+  lapi:
+    # Storage for the LAPI database and config. Empty storageClassName = cluster default class.
+    persistentVolume:
+      data:   {storageClassName: "", size: 1Gi}
+      config: {storageClassName: "", size: 100Mi}
   appsec:
     replicas: 2
     # Custom AppSec rules. The rule name must start with "custom/".
@@ -161,6 +166,7 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 | `proxy.trustedIPs` | Source ranges of your load balancer. Without this the WAF sees the LB as the client |
 | `proxy.replicas` / `proxy.autoscaling` | Proxy scaling |
 | `crowdsec.appsec.replicas` | AppSec scaling |
+| `crowdsec.lapi.persistentVolume.{data,config}.storageClassName` / `.size` | StorageClass and size of the LAPI volumes. Empty class = cluster default; set it if the cluster has no default class |
 | `crowdsec.appsec.rules` | Custom rules (rule `name` must start with `custom/`) |
 | `crs.*` | CRS paranoia level, anomaly threshold, disabled rule IDs, extra SecLang |
 
@@ -238,7 +244,7 @@ for the TLS error, most often `x509: certificate is valid for ...` (wrong `serve
 ## 5. Install
 
 ```sh
-helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.0 \
+helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.1 \
   -n waf -f my-values.yaml
 kubectl -n waf get pods -w
 ```
@@ -281,7 +287,7 @@ In `block` mode the attack requests return `403`.
 3. Switch:
 
    ```sh
-   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.0 \
+   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.1 \
      -n waf -f my-values.yaml --set waf.mode=block
    kubectl -n waf rollout restart deploy/waf-appsec
    ```
@@ -346,6 +352,7 @@ kubectl delete namespace waf   # also removes the Secrets created above
 | `helm install` fails with `tls.secretName is required` | Set `tls.secretName` and `upstream.host` |
 | Proxy pod stuck in `ContainerCreating` | A referenced Secret is missing: `kubectl -n waf describe pod` |
 | `ImagePullBackOff` | `imagePullSecrets` and `crowdsec.image.pullSecrets` both need the Harbor secret |
+| `waf-lapi-*` pod `Pending` with `unbound immediate PersistentVolumeClaims` | The cluster has no default StorageClass. Set `crowdsec.lapi.persistentVolume.*.storageClassName` (`kubectl get storageclass`), delete the Pending PVCs and the pod, then upgrade. A PVC's class cannot be changed in place |
 | AppSec pod waits for LAPI | `kubectl -n waf logs deploy/waf-lapi`, then restart AppSec |
 | Everything allowed in block mode | `kubectl -n waf rollout restart deploy/waf-appsec`; confirm `waf.mode=block` was applied: `helm get values waf -n waf` |
 | All requests blocked with 403 or 5xx | AppSec unreachable with `waf.failOpen=false`: `kubectl -n waf get pods`. Set `waf.mode=detect` to stop blocking |
