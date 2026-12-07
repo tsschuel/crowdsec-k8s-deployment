@@ -24,7 +24,7 @@ BUILD_ARGS_T    := --build-arg TRAEFIK_VERSION=$(TRAEFIK_VERSION) --build-arg BO
 BUILD_ARGS_C    := --build-arg CROWDSEC_VERSION=$(CROWDSEC_VERSION)
 
 .DEFAULT_GOAL := help
-.PHONY: help build build-traefik build-crowdsec push push-traefik push-crowdsec \
+.PHONY: help builder build build-traefik build-crowdsec push push-traefik push-crowdsec \
         helm-deps helm-lint helm-template helm-package helm-push release test test-clean clean
 
 help: ## Show this help
@@ -39,13 +39,19 @@ build-traefik: ## Build the Traefik + bouncer plugin image
 build-crowdsec: ## Build the CrowdSec image
 	docker build $(BUILD_ARGS_C) -t $(IMG_CROWDSEC):$(version) -t $(IMG_CROWDSEC):$(CROWDSEC_VERSION) images/crowdsec
 
+BUILDER ?= crowdsec-waf-builder
+
+# The default "docker" driver cannot build multi-platform images; use a docker-container builder.
+builder: ## Create the buildx builder used for multi-arch pushes (idempotent)
+	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER) --driver docker-container --bootstrap
+
 push: push-traefik push-crowdsec ## Build multi-arch images and push to Harbor
 
-push-traefik:
-	docker buildx build --platform $(PLATFORMS) $(BUILD_ARGS_T) -t $(IMG_TRAEFIK):$(version) --push images/traefik
+push-traefik: builder
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) $(BUILD_ARGS_T) -t $(IMG_TRAEFIK):$(version) --push images/traefik
 
-push-crowdsec:
-	docker buildx build --platform $(PLATFORMS) $(BUILD_ARGS_C) -t $(IMG_CROWDSEC):$(version) -t $(IMG_CROWDSEC):$(CROWDSEC_VERSION) --push images/crowdsec
+push-crowdsec: builder
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) $(BUILD_ARGS_C) -t $(IMG_CROWDSEC):$(version) -t $(IMG_CROWDSEC):$(CROWDSEC_VERSION) --push images/crowdsec
 
 helm-deps: ## Fetch chart dependencies (official crowdsec chart)
 	helm dependency update $(CHART_DIR)
