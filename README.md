@@ -111,6 +111,9 @@ proxy:
   trustedIPs: ["10.0.0.0/8"]         # source ranges of your load balancer / ingress
   service:
     type: LoadBalancer
+    # AWS: without this annotation Kubernetes creates a Classic ELB, which hides the client IP.
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-type: nlb
   autoscaling:
     enabled: false
     minReplicas: 2
@@ -169,6 +172,23 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 | `crowdsec.lapi.persistentVolume.{data,config}.storageClassName` / `.size` | StorageClass and size of the LAPI volumes. Empty class = cluster default; set it if the cluster has no default class |
 | `crowdsec.appsec.rules` | Custom rules (rule `name` must start with `custom/`) |
 | `crs.*` | CRS paranoia level, anomaly threshold, disabled rule IDs, extra SecLang |
+
+### Client IP behind a load balancer
+
+CrowdSec decisions, rate limits and the access log use the address the proxy sees. The chart sets `externalTrafficPolicy: Local` on a `LoadBalancer` Service, but that is not enough if the load balancer itself replaces the source address.
+
+- **AWS:** a plain `LoadBalancer` Service becomes a Classic ELB, which does not preserve the client IP for TCP/TLS passthrough (its hostname looks like `<name>-<digits>.<region>.elb.amazonaws.com`). Use a Network Load Balancer:
+  ```yaml
+  proxy:
+    service:
+      type: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: nlb
+  ```
+  Put all `proxy.service` settings under **one** `service:` key. A second `service:` key silently replaces the first. If the cluster runs the AWS Load Balancer Controller, use `aws-load-balancer-type: external` with `aws-load-balancer-nlb-target-type: instance` and `aws-load-balancer-scheme: internet-facing` instead.
+- **Changing the annotation on an existing Service** may not replace the cloud load balancer. Delete the Service and run `helm upgrade` again; the load balancer hostname changes, so update DNS.
+- **L7 load balancer or ingress in front** (it sends `X-Forwarded-For`): set `proxy.trustedIPs` to its source ranges. With an NLB the client IP is the TCP source address and `trustedIPs` is not needed.
+- Check: `kubectl -n waf logs deploy/<release>-crowdsec-waf-proxy | grep ClientAddr` from a client outside the VPC.
 
 ### Configuring the upstream
 
@@ -356,7 +376,7 @@ kubectl delete namespace waf   # also removes the Secrets created above
 | AppSec pod waits for LAPI | `kubectl -n waf logs deploy/waf-lapi`, then restart AppSec |
 | Everything allowed in block mode | `kubectl -n waf rollout restart deploy/waf-appsec`; confirm `waf.mode=block` was applied: `helm get values waf -n waf` |
 | All requests blocked with 403 or 5xx | AppSec unreachable with `waf.failOpen=false`: `kubectl -n waf get pods`. Set `waf.mode=detect` to stop blocking |
-| Client IP in logs is the load balancer | Set `proxy.trustedIPs` to the LB ranges and use `externalTrafficPolicy: Local` or proxy protocol |
+| Client IP in logs is the load balancer or a node IP (for example `192.168.x.x`) | See [Client IP behind a load balancer](#client-ip-behind-a-load-balancer) |
 | Legitimate request blocked | `kubectl -n waf logs deploy/waf-appsec` shows the CRS rule ID; exclude it with `crs.disabledRuleIds` or `crs.extraSecLang` |
 
 ## Testing on kind
