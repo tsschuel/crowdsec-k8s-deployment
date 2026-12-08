@@ -124,6 +124,17 @@ echo "== upgrade to block mode"
 deploy block
 portforward
 
+echo "== block mode: proxy pulls decisions from the LAPI"
+# Block mode streams IP decisions with the bouncer key. The LAPI records the plugin's user agent as
+# the bouncer type only after a pull it accepted; a rejected key leaves it missing.
+pulled=""
+for _ in $(seq 1 30); do
+  pulled=$(k exec "deploy/$(find_deploy lapi)" -- cscli bouncers list -o json 2>/dev/null | grep -o "Crowdsec-Bouncer-Traefik-Plugin" | head -1 || true)
+  [ -n "$pulled" ] && break
+  sleep 3
+done
+if [ -n "$pulled" ]; then ok "bouncer key accepted by LAPI"; else nok "LAPI never accepted a decisions pull from the proxy (bouncer key)"; fi
+
 echo "== block mode: attacks are blocked"
 check "clean request"             200 "$(status "$URL/")"
 check "SQL injection blocked"     403 "$(status "$SQLI")"

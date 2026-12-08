@@ -93,7 +93,7 @@ data:
               {{- end }}
               crowdsecLapiScheme: http
               crowdsecLapiHost: {{ include "crowdsec-waf.lapiHost" . | quote }}
-              crowdsecLapiKey: /secrets/bouncer/{{ .Values.secrets.bouncerKeyKey }}
+              crowdsecLapiKeyFile: /secrets/bouncer/{{ .Values.secrets.bouncerKeyKey }}
               crowdsecAppsecEnabled: true
               crowdsecAppsecScheme: http
               crowdsecAppsecHost: {{ include "crowdsec-waf.appsecHost" . | quote }}
