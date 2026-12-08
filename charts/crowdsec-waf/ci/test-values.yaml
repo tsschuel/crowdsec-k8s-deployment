@@ -3,3 +3,7 @@ tls:
   secretName: waf-frontend-tls
 upstream:
   host: my-api.default.svc.cluster.local
+tcpPassthrough:
+  ports:
+    - {name: mqtt, port: 1883, upstream: {host: mqtt.default.svc.cluster.local}}
+    - {name: mqtts, port: 8883, upstream: {host: mqtt.default.svc.cluster.local, port: 8883}}

@@ -21,6 +21,12 @@ spec:
     - name: https
       port: {{ .Values.proxy.service.port }}
       targetPort: websecure
+    {{- range .Values.tcpPassthrough.ports }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+      protocol: TCP
+    {{- end }}
 ---
 {{- if .Values.metrics.serviceMonitor.enabled }}
 apiVersion: v1

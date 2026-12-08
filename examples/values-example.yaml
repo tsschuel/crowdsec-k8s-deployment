@@ -15,6 +15,7 @@ crs:
 # --- Incoming TLS and routing ------------------------------------------------
 tls:
   secretName: waf-frontend-tls       # kubernetes.io/tls Secret in the release namespace
+  # minVersion: VersionTLS13         # TLS 1.2 and 1.3 by default; post-quantum hybrid key exchange is on by default
 
 route:
   rule: "Host(`api.example.com`)"
@@ -30,6 +31,17 @@ upstream:
   # serverName: my-api.internal       # if the certificate name differs from host
   # clientCertSecret: upstream-client # kubernetes.io/tls Secret, for mTLS to the backend
 
+# --- Raw TCP passthrough (optional, NOT inspected by the WAF) ----------------
+# Extra public ports whose bytes are forwarded unchanged to their own upstream.
+tcpPassthrough:
+  ports: []
+  # - name: mqtt
+  #   port: 1883
+  #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 1883}
+  # - name: mqtts
+  #   port: 8883
+  #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 8883}
+
 # --- Proxy -------------------------------------------------------------------
 proxy:
   replicas: 2
@@ -43,6 +55,14 @@ proxy:
   timeouts:
     shutdownGrace: 120s              # time WebSocket connections get to finish on rollout
 
+# --- CrowdSec Central API (CAPI) ---------------------------------------------
+capi:
+  enabled: false          # false = standalone, no traffic to CrowdSec servers; true = full CAPI integration
+  # console:              # optional, only with enabled: true
+  #   enrollKey: ""       # or create Secret crowdsec-waf-capi-enroll (key ENROLL_KEY) yourself
+  #   instanceName: waf-prod
+  #   tags: [prod]
+
 # Prometheus Operator (leave off if Alloy scrapes pods directly, see docs/alloy.md)
 metrics:
   podMonitor:
@@ -55,6 +75,9 @@ imagePullSecrets: [{name: harbor-pull}]
 crowdsec:
   image:
     pullSecrets: [{name: harbor-pull}]
+  # Behavioral detection from the proxy access logs (independent of capi.enabled).
+  agent:
+    enabled: false        # true = run the agent DaemonSet with the Traefik/HTTP scenarios
   appsec:
     replicas: 2
     # Custom AppSec rules. The rule name must start with "custom/".
