@@ -46,6 +46,9 @@ spec:
             - {name: websecure, containerPort: 8443}
             - {name: metrics, containerPort: 9100}
             - {name: ping, containerPort: 8082}
+            {{- range .Values.tcpPassthrough.ports }}
+            - {name: {{ .name }}, containerPort: {{ default .port .containerPort }}}
+            {{- end }}
           readinessProbe:
             httpGet: {path: /ping, port: ping}
             periodSeconds: 5

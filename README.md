@@ -13,7 +13,7 @@ client --TLS--> Traefik + bouncer plugin --> AppSec pods (OWASP CRS) --> LAPI
 | Path | Contents |
 |---|---|
 | `images/traefik` | Traefik with the CrowdSec bouncer plugin baked in |
-| `images/crowdsec` | CrowdSec with the CRS and virtual patching collections preselected |
+| `images/crowdsec` | CrowdSec with the CRS and virtual patching collections preselected, and the Traefik/HTTP scenarios for the optional agent |
 | `charts/crowdsec-waf` | Umbrella Helm chart (proxy + official `crowdsec` chart for LAPI and AppSec) |
 | `examples/values-example.yaml` | Starting point for your own values |
 | `docs/alloy.md` | Alloy config for logs (Loki) and metrics (Mimir) |
@@ -36,10 +36,12 @@ docker login harbor.monitor.c8y.io
 helm registry login harbor.monitor.c8y.io
 
 make help                 # list targets
-make release version=0.1.1
+make release version=0.2.0
 ```
 
 `make release` lints the chart, pushes multi-arch images, and pushes the chart as an OCI artifact.
+Building the CrowdSec image installs the Traefik/HTTP scenarios and downloads their data files from the CrowdSec Hub, so the
+build needs internet access. The running pods don't.
 Upstream versions are pinned in `versions.env`; keep `CROWDSEC_VERSION` equal to the appVersion of the
 `crowdsec` chart dependency (the subchart pulls the image by that tag).
 
@@ -90,6 +92,7 @@ crs:
 # --- Incoming TLS and routing ------------------------------------------------
 tls:
   secretName: waf-frontend-tls       # kubernetes.io/tls Secret in the release namespace
+  # minVersion: VersionTLS13         # TLS 1.2 and 1.3 by default; post-quantum hybrid key exchange is on by default
 
 route:
   rule: "Host(`api.example.com`)"
@@ -105,18 +108,40 @@ upstream:
   # serverName: my-api.internal       # if the certificate name differs from host
   # clientCertSecret: upstream-client # kubernetes.io/tls Secret, for mTLS to the backend
 
+# --- Raw TCP passthrough (optional, NOT inspected by the WAF) ----------------
+# Extra public ports whose bytes are forwarded unchanged to their own upstream.
+tcpPassthrough:
+  ports: []
+  # - name: mqtt
+  #   port: 1883
+  #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 1883}
+  # - name: mqtts
+  #   port: 8883
+  #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 8883}
+
 # --- Proxy -------------------------------------------------------------------
 proxy:
   replicas: 2
   trustedIPs: ["10.0.0.0/8"]         # source ranges of your load balancer / ingress
   service:
     type: LoadBalancer
+    # AWS: without this annotation Kubernetes creates a Classic ELB, which hides the client IP.
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-type: nlb
   autoscaling:
     enabled: false
     minReplicas: 2
     maxReplicas: 10
   timeouts:
     shutdownGrace: 120s              # time WebSocket connections get to finish on rollout
+
+# --- CrowdSec Central API (CAPI) ---------------------------------------------
+capi:
+  enabled: false          # false = standalone, no traffic to CrowdSec servers; true = full CAPI integration
+  # console:              # optional, only with enabled: true
+  #   enrollKey: ""       # or create Secret crowdsec-waf-capi-enroll (key ENROLL_KEY) yourself
+  #   instanceName: waf-prod
+  #   tags: [prod]
 
 # Prometheus Operator (leave off if Alloy scrapes pods directly, see docs/alloy.md)
 metrics:
@@ -130,6 +155,9 @@ imagePullSecrets: [{name: harbor-pull}]
 crowdsec:
   image:
     pullSecrets: [{name: harbor-pull}]
+  # Behavioral detection from the proxy access logs (independent of capi.enabled).
+  agent:
+    enabled: false        # true = run the agent DaemonSet with the Traefik/HTTP scenarios
   lapi:
     # Storage for the LAPI database and config. Empty storageClassName = cluster default class.
     persistentVolume:
@@ -161,6 +189,7 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 |---|---|
 | `waf.mode` | `detect` (default, log and alert only) or `block` |
 | `waf.failOpen` | Block mode only: allow traffic when AppSec is unreachable |
+| `tls.*` | Protocol versions, TLS 1.2 cipher suites, key exchange groups (post-quantum hybrids by default). See [TLS protocols, ciphers and post-quantum key exchange](#tls-protocols-ciphers-and-post-quantum-key-exchange) |
 | `route.rule` | Traefik router rule, e.g. ``Host(`api.example.com`)`` |
 | `upstream.*` | Host, port, scheme, CA Secret, optional client certificate Secret for mTLS |
 | `proxy.trustedIPs` | Source ranges of your load balancer. Without this the WAF sees the LB as the client |
@@ -168,7 +197,92 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 | `crowdsec.appsec.replicas` | AppSec scaling |
 | `crowdsec.lapi.persistentVolume.{data,config}.storageClassName` / `.size` | StorageClass and size of the LAPI volumes. Empty class = cluster default; set it if the cluster has no default class |
 | `crowdsec.appsec.rules` | Custom rules (rule `name` must start with `custom/`) |
+| `crowdsec.agent.enabled` | `false` (default): WAF rules only. `true`: behavioral detection from the proxy access logs. See [Behavioral detection (agent)](#behavioral-detection-agent) |
+| `capi.enabled` | `false` (default): standalone, no traffic to CrowdSec servers. `true`: register with the CrowdSec Central API. See [Central API (CAPI)](#central-api-capi) |
+| `tcpPassthrough.ports` | Extra public ports forwarded as raw TCP to their own upstream, not inspected by the WAF. See [Raw TCP passthrough](#raw-tcp-passthrough) |
 | `crs.*` | CRS paranoia level, anomaly threshold, disabled rule IDs, extra SecLang |
+
+### TLS protocols, ciphers and post-quantum key exchange
+
+The proxy terminates client TLS with the settings under `tls.*`. The defaults accept TLS 1.2 and 1.3, enable hybrid
+post-quantum key exchange, and allow only forward-secret AEAD cipher suites:
+
+```yaml
+tls:
+  minVersion: VersionTLS12            # VersionTLS12 or VersionTLS13
+  maxVersion: ""                      # empty = TLS 1.3
+  cipherSuites:                       # TLS 1.2 only, see below
+    - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+    - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  curvePreferences:                   # enabled key exchange groups (order is ignored)
+    - X25519MLKEM768                  # hybrid post-quantum (ML-KEM-768 + X25519)
+    - SecP256r1MLKEM768               # hybrid post-quantum (ML-KEM-768 + P-256)
+    - SecP384r1MLKEM1024              # hybrid post-quantum (ML-KEM-1024 + P-384)
+    - X25519
+    - CurveP256
+    - CurveP384
+  sniStrict: false
+  alpnProtocols: []                   # empty = h2, http/1.1
+```
+
+**Post-quantum key exchange.** The hybrid groups combine ML-KEM (FIPS 203) with a classical curve. That protects recorded
+traffic against later decryption by a quantum computer ("harvest now, decrypt later"), and stays as strong as the classical
+curve if ML-KEM were broken. They work with TLS 1.3 only. Clients that support them use them automatically: current Chrome,
+Edge, Firefox and Safari, Go 1.24+, and anything built on OpenSSL 3.5+ (check other runtimes, for example Java, individually). Other clients fall back to X25519 or P-256.
+
+- **Require post-quantum key exchange:** list only the hybrid groups and set `minVersion: VersionTLS13`. Clients without
+  ML-KEM support can no longer connect, so check your device and client inventory first.
+- **You choose the set, not the order.** Go ignores the order of `cipherSuites` and `curvePreferences` and picks from the
+  enabled entries by its own preference, which favors the hybrid post-quantum groups and AEAD suites.
+- **Only the listed groups are offered.** If you set your own `curvePreferences`, keep the hybrid groups in it, or post-quantum
+  key exchange is off.
+
+**Cipher suites.** `cipherSuites` applies to TLS 1.2 only. The TLS 1.3 suites (AES-128-GCM, AES-256-GCM,
+ChaCha20-Poly1305) are fixed by Go and cannot be restricted; all three are AEAD ciphers. AES-256 and ChaCha20 keep a large
+security margin against quantum attacks on symmetric keys, so no "post-quantum cipher" is needed. The quantum risk lies in key
+exchange and signatures.
+
+**Certificates and signatures stay classical.** The certificate in `tls.secretName` is RSA or ECDSA. Post-quantum (ML-DSA)
+certificates are not an option yet: public CAs don't issue them and clients don't accept them. Signatures only need to resist an attacker during the
+handshake, so they are less urgent than key exchange.
+
+**Scope:**
+
+- These settings apply to client connections on port 443. TLS 1.0 and 1.1 are not allowed. RC4, 3DES and unknown suite or group
+  names are rejected by `helm install`.
+- The hop to the upstream (`upstream.scheme: https`) uses Go's client defaults, which also offer X25519MLKEM768 first. It's
+  used if the upstream supports it.
+- Raw TCP passthrough ports are not affected: TLS on them is negotiated between the client and its upstream.
+- A load balancer that terminates TLS in front of the proxy (for example an ALB, or an NLB with a TLS listener) applies its
+  own policy instead. With the recommended NLB in TCP mode, the proxy's settings are what clients see.
+
+**Check** with OpenSSL 3.5 or newer:
+
+```sh
+openssl s_client -connect api.example.com:443 -groups X25519MLKEM768 </dev/null 2>/dev/null | grep "Negotiated TLS1.3 group"
+# Negotiated TLS1.3 group: X25519MLKEM768
+```
+
+### Client IP behind a load balancer
+
+CrowdSec decisions, rate limits and the access log use the address the proxy sees. The chart sets `externalTrafficPolicy: Local` on a `LoadBalancer` Service, but that is not enough if the load balancer itself replaces the source address.
+
+- **AWS:** a plain `LoadBalancer` Service becomes a Classic ELB, which does not preserve the client IP for TCP/TLS passthrough (its hostname looks like `<name>-<digits>.<region>.elb.amazonaws.com`). Use a Network Load Balancer:
+  ```yaml
+  proxy:
+    service:
+      type: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: nlb
+  ```
+  Put all `proxy.service` settings under **one** `service:` key. A second `service:` key silently replaces the first. If the cluster runs the AWS Load Balancer Controller, use `aws-load-balancer-type: external` with `aws-load-balancer-nlb-target-type: instance` and `aws-load-balancer-scheme: internet-facing` instead.
+- **Changing the annotation on an existing Service** may not replace the cloud load balancer. Delete the Service and run `helm upgrade` again; the load balancer hostname changes, so update DNS.
+- **L7 load balancer or ingress in front** (it sends `X-Forwarded-For`): set `proxy.trustedIPs` to its source ranges. With an NLB the client IP is the TCP source address and `trustedIPs` is not needed.
+- Check: `kubectl -n waf logs deploy/<release>-crowdsec-waf-proxy | grep ClientAddr` from a client outside the VPC.
 
 ### Configuring the upstream
 
@@ -244,7 +358,7 @@ for the TLS error, most often `x509: certificate is valid for ...` (wrong `serve
 ## 5. Install
 
 ```sh
-helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.1 \
+helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.0 \
   -n waf -f my-values.yaml
 kubectl -n waf get pods -w
 ```
@@ -287,7 +401,7 @@ In `block` mode the attack requests return `403`.
 3. Switch:
 
    ```sh
-   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.1.1 \
+   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.0 \
      -n waf -f my-values.yaml --set waf.mode=block
    kubectl -n waf rollout restart deploy/waf-appsec
    ```
@@ -318,6 +432,139 @@ the re-encrypted hop, with no extra configuration. Things to know:
 
 This has not been verified against a live cluster yet: run the test above before relying on it, and confirm the bouncer plugin
 does not interfere with the upgrade in your environment.
+
+## Central API (CAPI)
+
+`capi.enabled` decides whether the installation talks to CrowdSec's servers.
+
+| | `capi.enabled: false` (default) | `capi.enabled: true` |
+|---|---|---|
+| CAPI registration | No | The LAPI registers once; credentials are kept on the LAPI config volume |
+| Signals (alerts) shared with CrowdSec | No | Yes |
+| Community blocklist | No | Pulled into the LAPI, enforced in `block` mode only |
+| CrowdSec Console | No | Optional, with `capi.console.enrollKey` |
+| Outbound traffic to CrowdSec | None | HTTPS from the LAPI pod to CrowdSec (`*.crowdsec.net`) |
+
+In both modes, the WAF rules come from the image (OWASP CRS, virtual patching) and AppSec pods never contact CrowdSec.
+Standalone mode keeps working without internet access; rule updates come with new image versions (`make release`).
+
+```yaml
+capi:
+  enabled: true
+  console:                     # optional
+    enrollKey: "<key from app.crowdsec.net>"
+    instanceName: waf-prod
+    tags: [prod]
+```
+
+To keep the enrollment key out of the values, leave `enrollKey` empty and create the Secret yourself:
+`kubectl -n waf create secret generic crowdsec-waf-capi-enroll --from-literal=ENROLL_KEY=<key>`.
+Console sharing and management options go into `crowdsec.config."console.yaml"` (see the CrowdSec Console documentation).
+
+**Switching** in either direction: run `helm upgrade`, then `kubectl -n waf rollout restart deploy/waf-lapi`. The LAPI reads the
+setting on start. On every start in standalone mode it removes the CAPI client from its config, so turning it off takes effect
+even if the instance was registered before. Turning it back on reuses the stored credentials. Check with
+`kubectl -n waf exec deploy/waf-lapi -- cscli capi status`.
+
+How it works: the chart renders ConfigMap `crowdsec-waf-capi` with `DISABLE_ONLINE_API`, and the LAPI loads it through
+`crowdsec.lapi.envFrom`. Keep that entry if you override `crowdsec.lapi.envFrom`, and don't set `DISABLE_ONLINE_API` in
+`crowdsec.lapi.env`; the chart refuses to install if you do. One exception: if you turn off the LAPI config volume
+(`crowdsec.lapi.persistentVolume.config.enabled: false`) in standalone mode, the crowdsec chart would register with CAPI in an
+install hook. In that case add `{name: DISABLE_ONLINE_API, value: "true"}` to `crowdsec.lapi.env`; the chart tells you so.
+
+## Behavioral detection (agent)
+
+The WAF judges each request on its own. The agent adds detection across requests: it reads the proxy access logs and
+recognizes patterns such as scanning for many paths, crawling, brute force on login endpoints, requests for sensitive files,
+bad user agents and probes for known CVEs. A source IP that triggers a scenario gets a ban decision in the LAPI (4 hours with
+the default CrowdSec profile). In `block` mode the proxy then rejects all requests from that IP; in `detect` mode the decision is
+only recorded.
+
+```yaml
+crowdsec:
+  agent:
+    enabled: true
+```
+
+The switch is independent of `capi.enabled`. In standalone mode the agent works fully offline: the scenarios
+(`crowdsecurity/traefik`, which brings `crowdsecurity/base-http-scenarios` and `crowdsecurity/http-cve`) and their data files are
+installed in the image at build time, and agent pods always run with CAPI disabled.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `crowdsec.agent.enabled` | `false` | Run the agent |
+| `crowdsec.container_runtime` | `containerd` | Log format of the nodes: `containerd` (EKS, AKS, GKE, kind) or `docker` |
+| `crowdsec.agent.acquisition` | proxy pods in any namespace | Which pod logs to read. The chart checks that an entry matches this release's proxy pods |
+| `crowdsec.agent.resources`, `.tolerations`, `.nodeSelector` | | Scheduling of the agent pods |
+
+Things to know:
+
+- **Deployment shape.** The agent runs as a DaemonSet on every node and reads `/var/log/containers` through a read-only
+  hostPath. The namespace must allow hostPath volumes (Pod Security `baseline` or `privileged`, not `restricted`). Tainted nodes
+  that run proxy pods need matching `crowdsec.agent.tolerations`.
+- **Access log format.** With the agent on, `proxy.accessLog.format` is forced to `common`, the format the Traefik parser is
+  known to read in the pinned CrowdSec version. Adjust log pipelines that expect JSON (see `docs/alloy.md`).
+- **Client IP.** Scenarios group by the client address in the access log, which is the TCP source address. Behind an NLB
+  that preserves it (see [Client IP behind a load balancer](#client-ip-behind-a-load-balancer)) this is the real client.
+  Private addresses (10/8, 172.16/12, 192.168/16, 127/8) are whitelisted by the image and never banned, so with an L7 load
+  balancer in front the agent bans nobody.
+- **Several releases on the same nodes.** The default acquisition reads the proxy logs of every release. Set
+  `crowdsec.agent.acquisition[0].namespace` to the release namespace so each agent only reads its own proxy.
+- **Also in AppSec pods.** The scenarios are part of the shared image, so AppSec pods load them too. They have no access log
+  input there and stay idle.
+- **Check:** `kubectl -n waf exec ds/waf-agent -- cscli metrics show acquisition` lists the proxy log files with parsed lines,
+  and `kubectl -n waf exec deploy/waf-lapi -- cscli decisions list` shows the bans.
+- **Unban an IP:** `kubectl -n waf exec deploy/waf-lapi -- cscli decisions delete --ip <ip>`.
+
+## Raw TCP passthrough
+
+The proxy can expose extra ports next to 443 and forward them as plain TCP to an upstream of your choice. Use this for
+protocols other than HTTP, for example MQTT on 1883 and 8883. The bytes are passed through unchanged:
+
+- **No WAF and no CrowdSec.** Traffic on these ports is not inspected, and CrowdSec IP decisions do not apply to it.
+- **No protocol handling.** The proxy does not terminate TLS or parse anything. On a TLS port (for example 8883) the TLS
+  session, including client certificates, runs between the client and the upstream. The proxy needs no certificate for it.
+- **Client IP.** The upstream sees the proxy pod as the source address, not the client.
+
+```yaml
+tcpPassthrough:
+  ports:
+    - name: mqtt                 # lowercase, max 15 chars, unique
+      port: 1883                 # public port on the proxy Service
+      upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 1883}
+    - name: mqtts
+      port: 8883
+      upstream: {host: mqtt.my-namespace.svc.cluster.local}   # port defaults to the public port
+    - name: p2883
+      port: 2883
+      upstream: {host: other.my-namespace.svc.cluster.local, port: 2883}
+    - name: p9883
+      port: 9883
+      upstream: {host: other.my-namespace.svc.cluster.local, port: 9883}
+```
+
+| Value | Default | Meaning |
+|---|---|---|
+| `tcpPassthrough.ports[].name` | required | Name of the entry point and of the Service and container port |
+| `tcpPassthrough.ports[].port` | required | Public port on the proxy Service |
+| `tcpPassthrough.ports[].containerPort` | `port` | Port the proxy listens on. Must be `>= 1024` (the proxy runs as non-root): set it when `port` is below 1024 |
+| `tcpPassthrough.ports[].upstream.host` | required | DNS name of the upstream, e.g. `<service>.<namespace>.svc.cluster.local` |
+| `tcpPassthrough.ports[].upstream.port` | `port` | Port of the upstream |
+| `tcpPassthrough.timeouts.read` / `.write` | `0s` | Timeouts on the TCP entry points. `0s` keeps idle long-lived connections open |
+
+All ports share the proxy Service and its load balancer, so clients use the same host name with a different port.
+On AWS, the NLB gets one listener per port; open the ports in any security group or firewall in front.
+
+Things to know:
+
+- **Rollouts and scaling.** Connections stay on the pod that accepted them. On rollout or scale-down, the proxy gives them
+  `proxy.timeouts.shutdownGrace` to finish and then closes them. Clients must reconnect.
+- **Idle timeouts.** Keep `tcpPassthrough.timeouts.read` at `0s` unless you want idle connections cut. A load balancer in front
+  has its own idle timeout (350s on an AWS NLB), so clients should send keepalives more often than that.
+- **Monitoring.** Traefik writes no access log for TCP routers. Its metrics show open connections per entry point
+  (`entrypoint="tcp-<name>"`).
+- **Check** from inside the cluster that the upstream is reachable, for example
+  `kubectl -n waf run nc --rm -it --image=busybox --restart=Never -- nc -zv mqtt.my-namespace.svc.cluster.local 1883`.
 
 ## Operations
 
@@ -356,7 +603,10 @@ kubectl delete namespace waf   # also removes the Secrets created above
 | AppSec pod waits for LAPI | `kubectl -n waf logs deploy/waf-lapi`, then restart AppSec |
 | Everything allowed in block mode | `kubectl -n waf rollout restart deploy/waf-appsec`; confirm `waf.mode=block` was applied: `helm get values waf -n waf` |
 | All requests blocked with 403 or 5xx | AppSec unreachable with `waf.failOpen=false`: `kubectl -n waf get pods`. Set `waf.mode=detect` to stop blocking |
-| Client IP in logs is the load balancer | Set `proxy.trustedIPs` to the LB ranges and use `externalTrafficPolicy: Local` or proxy protocol |
+| Client IP in logs is the load balancer or a node IP (for example `192.168.x.x`) | See [Client IP behind a load balancer](#client-ip-behind-a-load-balancer) |
+| Agent pods `Pending` or rejected | The agent reads node log files through hostPath: the namespace must allow it (Pod Security `privileged` or `baseline`), and nodes with taints need `crowdsec.agent.tolerations` |
+| Agent sees no proxy logs | `kubectl -n waf exec ds/waf-agent -- cscli metrics show acquisition` shows no file for the proxy: check `crowdsec.container_runtime` and `crowdsec.agent.acquisition` |
+| `cscli capi status` fails with `capi.enabled=true` | Restart the LAPI after the upgrade; check its logs for the registration and that the pod can reach CrowdSec over HTTPS |
 | Legitimate request blocked | `kubectl -n waf logs deploy/waf-appsec` shows the CRS rule ID; exclude it with `crs.disabledRuleIds` or `crs.extraSecLang` |
 
 ## Testing on kind
@@ -369,6 +619,7 @@ make test-clean    # delete the kind cluster
 
 `make test` builds both images locally (`local/...:e2e`), creates a kind cluster, deploys an echo backend and the chart
 in detect mode, then checks: clean requests pass, SQL injection, path traversal and a custom `/debug` rule are allowed but
-raise alerts, and a WebSocket upgrade returns `101`. It then upgrades to block mode and checks that the attacks and the custom
-rule return `403` while clean requests and the WebSocket upgrade still succeed. On failure it prints proxy and AppSec logs.
+raise alerts, a WebSocket upgrade returns `101`, the LAPI has no CAPI client (standalone), the agent parses the proxy access logs, and the proxy negotiates X25519MLKEM768 (needs OpenSSL 3.5+ locally, otherwise skipped) and still accepts classical X25519. It then upgrades to block mode and checks that the attacks and the custom
+rule return `403` while clean requests and the WebSocket upgrade still succeed. Finally it sends the same attacks as plain
+HTTP over a raw TCP passthrough port (2883, forwarded to the echo backend) and checks that they are not blocked. On failure it prints proxy and AppSec logs.
 The backend is plain HTTP, so TLS to the upstream (`upstream.scheme=https`) is not covered.

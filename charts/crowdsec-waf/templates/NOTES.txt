@@ -7,5 +7,31 @@ Review alerts:   kubectl -n {{ .Release.Namespace }} exec deploy/{{ .Release.Nam
 Switch to block: helm upgrade {{ .Release.Name }} <chart> --reuse-values --set waf.mode=block
 {{- end }}
 
+{{- if .Values.capi.enabled }}
+
+Central API (CAPI): enabled. The LAPI shares signals with CrowdSec and pulls the community blocklist
+(enforced in block mode only){{ if .Values.capi.console.enrollKey }} and enrolls into the CrowdSec Console{{ end }}.
+Check:  kubectl -n {{ .Release.Namespace }} exec deploy/{{ .Release.Name }}-lapi -- cscli capi status
+{{- else }}
+
+Central API (CAPI): disabled, standalone. Nothing is sent to or pulled from CrowdSec servers.
+{{- end }}
+After changing capi.*: kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ .Release.Name }}-lapi
+{{- if .Values.crowdsec.agent.enabled }}
+
+Agent (behavioral detection): enabled, reads the proxy access logs on every node.
+IP bans from its scenarios are {{ if include "crowdsec-waf.isBlock" . }}enforced by the proxy{{ else }}recorded but not enforced (detect mode){{ end }}.
+Check:  kubectl -n {{ .Release.Namespace }} exec ds/{{ .Release.Name }}-agent -- cscli metrics show acquisition
+{{- else }}
+
+Agent (behavioral detection): disabled. Enable with crowdsec.agent.enabled=true.
+{{- end }}
+
 Proxy service:  {{ include "crowdsec-waf.proxyName" . }}:{{ .Values.proxy.service.port }}
+{{- with .Values.tcpPassthrough.ports }}
+TCP passthrough (not inspected by the WAF):
+{{- range . }}
+  :{{ .port }} -> {{ .upstream.host }}:{{ default .port .upstream.port }}
+{{- end }}
+{{- end }}
 AppSec/CRS tuning or custom rule changes need: kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ .Release.Name }}-appsec

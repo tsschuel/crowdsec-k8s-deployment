@@ -47,6 +47,17 @@ data:
         forwardedHeaders:
           trustedIPs: {{ toJson . }}
         {{- end }}
+      {{- range .Values.tcpPassthrough.ports }}
+      # Raw TCP passthrough, no WAF.
+      tcp-{{ .name }}:
+        address: ":{{ default .port .containerPort }}"
+        transport:
+          respondingTimeouts:
+            readTimeout: {{ $.Values.tcpPassthrough.timeouts.read | quote }}
+            writeTimeout: {{ $.Values.tcpPassthrough.timeouts.write | quote }}
+          lifeCycle:
+            graceTimeOut: {{ $.Values.proxy.timeouts.shutdownGrace | quote }}
+      {{- end }}
       metrics:
         address: ":9100"
       ping:
@@ -111,10 +122,41 @@ data:
             - certFile: /certs/upstream-client/tls.crt
               keyFile: /certs/upstream-client/tls.key
           {{- end }}
+    {{- with .Values.tcpPassthrough.ports }}
+    # Raw TCP passthrough: HostSNI(`*`) without a tls block forwards bytes unchanged, no middlewares.
+    tcp:
+      routers:
+        {{- range . }}
+        tcp-{{ .name }}:
+          entryPoints: [tcp-{{ .name }}]
+          rule: "HostSNI(`*`)"
+          service: tcp-{{ .name }}
+        {{- end }}
+      services:
+        {{- range . }}
+        tcp-{{ .name }}:
+          loadBalancer:
+            servers:
+              - address: "{{ .upstream.host }}:{{ default .port .upstream.port }}"
+        {{- end }}
+    {{- end }}
     tls:
       certificates:
         - certFile: /certs/frontend/tls.crt
           keyFile: /certs/frontend/tls.key
       options:
         default:
-          minVersion: {{ .Values.tls.minVersion }}
+          minVersion: {{ .Values.tls.minVersion | quote }}
+          {{- with .Values.tls.maxVersion }}
+          maxVersion: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.tls.cipherSuites }}
+          cipherSuites: {{ toJson . }}
+          {{- end }}
+          {{- with .Values.tls.curvePreferences }}
+          curvePreferences: {{ toJson . }}
+          {{- end }}
+          sniStrict: {{ .Values.tls.sniStrict }}
+          {{- with .Values.tls.alpnProtocols }}
+          alpnProtocols: {{ toJson . }}
+          {{- end }}

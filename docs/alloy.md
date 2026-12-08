@@ -43,6 +43,11 @@ loki.process "waf" {
     }
     stage.labels { values = { status = "", router = "" } }
   }
+  // With crowdsec.agent.enabled=true the access log is in Traefik's "common" format instead.
+  // Replace stage.json above with:
+  //   stage.regex {
+  //     expression = "^\\S+ \\S+ \\S+ \\[[^\\]]+\\] \"[^\"]*\" (?P<status>\\d{3}) \\S+ \"[^\"]*\" \"[^\"]*\" \\d+ \"(?P<router>[^\"]*)\""
+  //   }
   forward_to = [loki.write.default.receiver]
 }
 

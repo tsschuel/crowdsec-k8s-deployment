@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test on kind: deploys the chart in detect mode, checks that attacks are logged but allowed,
-# upgrades to block mode, checks that attacks and a custom rule are blocked, and that WebSocket upgrades work.
+# upgrades to block mode, checks that attacks and a custom rule are blocked, that WebSocket upgrades work,
+# and that the raw TCP passthrough port forwards traffic without WAF inspection.
 #
 # Env: CLUSTER (kind cluster name), NS, REL, IMG_TRAEFIK, IMG_CROWDSEC, CROWDSEC_VERSION, TAG, KEEP=1 to keep the cluster.
 set -euo pipefail
@@ -12,6 +13,7 @@ TAG=${TAG:-e2e}
 IMG_TRAEFIK=${IMG_TRAEFIK:-local/crowdsec-waf-traefik}
 IMG_CROWDSEC=${IMG_CROWDSEC:-local/crowdsec-waf-crowdsec}
 LOCAL_PORT=${LOCAL_PORT:-18443}
+LOCAL_TCP_PORT=${LOCAL_TCP_PORT:-12883}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 PF_PID=""
@@ -71,11 +73,12 @@ deploy() { # deploy <mode>
   k rollout restart "deploy/$(find_deploy appsec)" >/dev/null
   k rollout status "deploy/$(find_deploy appsec)" --timeout=300s
   k rollout status "deploy/$(find_deploy proxy)" --timeout=300s
+  k rollout status "ds/$REL-agent" --timeout=300s
 }
 
 portforward() {
   [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
-  k port-forward "svc/$(k get svc -o name | grep -- 'proxy$' | sed 's|.*/||')" "$LOCAL_PORT:443" >/dev/null 2>&1 &
+  k port-forward "svc/$(k get svc -o name | grep -- 'proxy$' | sed 's|.*/||')" "$LOCAL_PORT:443" "$LOCAL_TCP_PORT:2883" >/dev/null 2>&1 &
   PF_PID=$!
   for _ in $(seq 1 30); do
     [ "$(status "https://localhost:$LOCAL_PORT/")" != "000" ] && return 0
@@ -87,6 +90,7 @@ portforward() {
 URL="https://localhost:$LOCAL_PORT"
 SQLI="$URL/?id=1%27%20OR%20%271%27=%271"
 TRAVERSAL="$URL/../../etc/passwd"
+TCP_URL="http://localhost:$LOCAL_TCP_PORT"   # plain HTTP over the raw TCP passthrough port
 
 echo "== deploy (detect mode)"
 deploy detect
@@ -104,6 +108,16 @@ for _ in $(seq 1 20); do
   sleep 3
 done
 if [ -n "$alerts" ] && [ "$alerts" != "null" ] && [ "$alerts" != "[]" ]; then ok "alerts recorded in LAPI"; else nok "no alerts recorded in LAPI"; fi
+if k exec "deploy/$(find_deploy lapi)" -- cscli capi status >/dev/null 2>&1; then nok "standalone: LAPI has a CAPI client"; else ok "standalone: no CAPI client in LAPI"; fi
+# Agent: the proxy access log lines must be read and parsed. Bans cannot be shown here: port-forwarded
+# traffic comes from 127.0.0.1, which the image whitelists.
+parsed=""
+for _ in $(seq 1 20); do
+  parsed=$(k exec "ds/$REL-agent" -- cscli metrics show acquisition -o json 2>/dev/null | grep -Eo "\"parsed\": *[1-9][0-9]*" | head -1 || true)
+  [ -n "$parsed" ] && break
+  sleep 3
+done
+if [ -n "$parsed" ]; then ok "agent parses proxy access logs ($parsed)"; else nok "agent parsed no proxy access log lines"; fi
 ws=$(ws_status); case "$ws" in *101*) ok "WebSocket upgrade ($ws)";; *) nok "WebSocket upgrade (got '$ws')";; esac
 
 echo "== upgrade to block mode"
@@ -117,10 +131,28 @@ check "path traversal blocked"    403 "$(status --path-as-is "$TRAVERSAL")"
 check "custom rule /debug blocked" 403 "$(status "$URL/debug")"
 ws=$(ws_status); case "$ws" in *101*) ok "WebSocket upgrade ($ws)";; *) nok "WebSocket upgrade (got '$ws')";; esac
 
+echo "== TLS: post-quantum hybrid key exchange, classical fallback"
+tls_group() { # tls_group <group>: the key exchange group the proxy negotiated, empty on failure
+  openssl s_client -connect "localhost:$LOCAL_PORT" -servername localhost -groups "$1" </dev/null 2>/dev/null \
+    | grep -Eo "Negotiated TLS1.3 group: [A-Za-z0-9]+|Server Temp Key: [A-Za-z0-9]+" | head -1 | sed "s/.*: //" || true
+}
+if openssl list -kem-algorithms 2>/dev/null | grep -qi mlkem; then
+  check "PQC hybrid X25519MLKEM768 negotiated" X25519MLKEM768 "$(tls_group X25519MLKEM768)"
+else
+  echo "  SKIP  PQC handshake: local openssl ($(openssl version)) has no ML-KEM, needs OpenSSL 3.5+"
+fi
+check "classical X25519 fallback" X25519 "$(tls_group X25519)"
+
+echo "== TCP passthrough: forwarded, not inspected"
+check "TCP passthrough clean request"     200 "$(status "$TCP_URL/")"
+check "TCP passthrough SQL injection"     200 "$(status "$TCP_URL/?id=1%27%20OR%20%271%27=%271")"
+check "TCP passthrough custom rule /debug" 200 "$(status "$TCP_URL/debug")"
+
 echo
 echo "passed: $pass  failed: $fail"
 if [ "$fail" -gt 0 ]; then
   echo "--- proxy logs"; k logs "deploy/$(find_deploy proxy)" --tail=40 || true
   echo "--- appsec logs"; k logs "deploy/$(find_deploy appsec)" --tail=60 || true
+  echo "--- agent logs"; k logs "ds/$REL-agent" --tail=40 || true
   exit 1
 fi

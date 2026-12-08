@@ -94,7 +94,38 @@ route:
 tls:
   # -- Secret of type kubernetes.io/tls (tls.crt, tls.key). Required.
   secretName: ""
+  # -- Lowest accepted protocol: VersionTLS12 or VersionTLS13.
   minVersion: VersionTLS12
+  # -- Highest accepted protocol. Empty = newest supported (TLS 1.3).
+  maxVersion: ""
+  # -- TLS 1.2 cipher suites (Go/Traefik names). TLS 1.3 suites cannot be configured in Go: it always
+  #    offers TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256.
+  #    Default: ECDHE with AEAD only (forward secrecy, no CBC, no RSA key exchange).
+  #    The list sets which suites are enabled; Go ignores its order and applies its own preference.
+  #    Empty list = Traefik/Go default set.
+  cipherSuites:
+    - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+    - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  # -- Enabled key exchange groups. Go ignores the order and applies its own preference, which puts the
+  #    hybrid post-quantum groups (ML-KEM) ahead of the classical ones. They are used with TLS 1.3
+  #    clients that support them; everyone else falls back to a classical group.
+  #    Only the listed groups are offered: remove the classical ones to require post-quantum key
+  #    exchange (then minVersion must be VersionTLS13). Empty list = Go default.
+  curvePreferences:
+    - X25519MLKEM768
+    - SecP256r1MLKEM768
+    - SecP384r1MLKEM1024
+    - X25519
+    - CurveP256
+    - CurveP384
+  # -- Reject TLS connections without a matching SNI host name (no default certificate).
+  sniStrict: false
+  # -- ALPN protocols. Empty = Traefik default (h2, http/1.1).
+  alpnProtocols: []
 
 # Upstream REST service (re-encrypted).
 upstream:
@@ -111,6 +142,23 @@ upstream:
   # -- Secret (kubernetes.io/tls) with a client certificate for mTLS to the upstream. Optional.
   clientCertSecret: ""
 
+# Additional public ports forwarded as raw TCP to their own upstream. Bytes are passed through
+# unchanged: no TLS termination, no WAF/CrowdSec inspection, no protocol handling. TLS on such a port
+# runs end to end between client and upstream. Empty list = no extra ports.
+tcpPassthrough:
+  ports: []
+    # - name: mqtt              # lowercase, max 15 chars; used for the entry point and port names
+    #   port: 1883              # Service (public) port
+    #   containerPort: 1883     # optional, defaults to port; must be >= 1024 (proxy runs as non-root)
+    #   upstream:
+    #     host: mqtt.my-namespace.svc.cluster.local
+    #     port: 1883            # optional, defaults to port
+  # -- Timeouts on the TCP entry points. Go duration strings, "0s" = no timeout. Keep them at 0s for
+  #    long-lived connections; a value cuts connections that are idle for that long.
+  timeouts:
+    read: 0s
+    write: 0s
+
 # Generated bouncer API key shared by the proxy and CrowdSec LAPI.
 # The name must match crowdsec.lapi.env[BOUNCER_KEY_traefik] below (subchart values cannot be templated).
 secrets:
@@ -119,6 +167,25 @@ secrets:
   create: true
   name: crowdsec-waf-secrets
   bouncerKeyKey: bouncer-api-key
+
+# CrowdSec Central API (CAPI).
+# Rendered into ConfigMap "crowdsec-waf-capi" (and Secret "crowdsec-waf-capi-enroll"), loaded by the
+# LAPI through crowdsec.lapi.envFrom below. After changing these values restart the LAPI:
+#   kubectl rollout restart deploy/<release>-lapi
+capi:
+  # -- false (default): standalone. The LAPI does not register with CAPI and nothing is sent to or
+  #    pulled from CrowdSec servers (no signals, no community blocklist, no console).
+  #    true: register with CAPI, share signals and pull the community blocklist (enforced in block mode).
+  enabled: false
+  # Optional enrollment into the CrowdSec Console (only used when capi.enabled is true).
+  console:
+    # -- Enrollment key from app.crowdsec.net. Stored in Secret "crowdsec-waf-capi-enroll" (key ENROLL_KEY).
+    #    Leave empty and create that Secret yourself to keep the key out of the values.
+    enrollKey: ""
+    # -- Instance name shown in the Console. Empty = LAPI pod name.
+    instanceName: ""
+    # -- Tags shown in the Console.
+    tags: []
 
 metrics:
   serviceMonitor:
@@ -158,6 +225,14 @@ crowdsec:
         enabled: true
         storageClassName: ""
         size: 100Mi
+    # -- CAPI switch (capi.* above). Keep these refs when overriding envFrom, and do not set
+    #    DISABLE_ONLINE_API in env: env takes precedence over envFrom.
+    envFrom:
+      - configMapRef:
+          name: crowdsec-waf-capi
+      - secretRef:
+          name: crowdsec-waf-capi-enroll
+          optional: true
     env:
       - name: DISABLE_AGENT
         value: "true"
@@ -166,10 +241,30 @@ crowdsec:
           secretKeyRef:
             name: crowdsec-waf-secrets
             key: bouncer-api-key
+  # -- Container runtime of the nodes, decides how the agent reads container log files:
+  #    containerd (EKS, AKS, GKE, kind, most clusters) or docker.
+  container_runtime: containerd
+  # Agent: behavioral detection from the proxy access logs (probing, crawling, brute force, sensitive
+  # files, known CVE probes). Independent of capi.enabled; works fully standalone. A DaemonSet that
+  # reads the proxy container logs on each node, sends alerts to the LAPI, and the resulting IP bans
+  # are enforced by the proxy in block mode. Scenarios come from the image (crowdsecurity/traefik).
   agent:
-    # -- Behavioural detection from proxy access logs (brute force, probing, ...).
-    #    Needs an acquisition for the proxy pods and accessLog.format "common".
+    # -- Switch: true = run the agent, false (default) = WAF rules only.
     enabled: false
+    # -- Proxy pod logs to read. Matches the proxy of any release on the node; set namespace to the
+    #    release namespace if several releases share nodes. Must still match the proxy pod names if
+    #    you set nameOverride/fullnameOverride (the chart checks this).
+    acquisition:
+      - namespace: "*"
+        podName: "*-crowdsec-waf-proxy-*"
+        program: traefik
+    env:
+      # Already installed in the image (no Hub download at runtime).
+      - name: COLLECTIONS
+        value: "crowdsecurity/traefik"
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {memory: 256Mi}
   appsec:
     enabled: true
     replicas: 2

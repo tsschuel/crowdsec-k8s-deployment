@@ -11,7 +11,7 @@
 -include versions.env
 export
 
-version   ?= 0.1.1
+version   ?= 0.2.0
 repo      ?= harbor.monitor.c8y.io/test1
 helmrepo  ?= harbor.monitor.c8y.io/charts
 PLATFORMS ?= linux/amd64,linux/arm64
@@ -59,6 +59,7 @@ helm-deps: ## Fetch chart dependencies (official crowdsec chart)
 helm-lint: helm-deps ## Lint the chart in detect and block mode
 	helm lint $(CHART_DIR) -f $(CHART_DIR)/ci/test-values.yaml
 	helm lint $(CHART_DIR) -f $(CHART_DIR)/ci/test-values.yaml --set waf.mode=block
+	helm lint $(CHART_DIR) -f $(CHART_DIR)/ci/test-values.yaml --set crowdsec.agent.enabled=true --set capi.enabled=true
 
 helm-template: helm-deps ## Render the chart (smoke test)
 	helm template test $(CHART_DIR) -f $(CHART_DIR)/ci/test-values.yaml > /dev/null

@@ -1,0 +1,33 @@
+{{- /*
+CAPI switch for the LAPI, loaded through crowdsec.lapi.envFrom. Names are fixed because subchart
+values cannot be templated. DISABLE_ONLINE_API is read by the LAPI start script on every start:
+true removes the CAPI client from the config, false registers (once) and keeps it.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crowdsec-waf-capi
+  labels:
+    {{- include "crowdsec-waf.labels" . | nindent 4 }}
+data:
+  DISABLE_ONLINE_API: {{ ternary "false" "true" .Values.capi.enabled | quote }}
+  {{- if .Values.capi.enabled }}
+  {{- with .Values.capi.console.instanceName }}
+  ENROLL_INSTANCE_NAME: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.capi.console.tags }}
+  ENROLL_TAGS: {{ join " " . | quote }}
+  {{- end }}
+  {{- end }}
+{{- if and .Values.capi.enabled .Values.capi.console.enrollKey }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: crowdsec-waf-capi-enroll
+  labels:
+    {{- include "crowdsec-waf.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  ENROLL_KEY: {{ .Values.capi.console.enrollKey | quote }}
+{{- end }}

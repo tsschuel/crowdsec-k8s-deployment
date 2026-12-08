@@ -5,6 +5,12 @@ upstream:
   host: echo.waf-e2e.svc.cluster.local
   port: 8080
   scheme: http
+# Raw TCP passthrough to the same echo backend: plain HTTP over this port must bypass the WAF.
+tcpPassthrough:
+  ports:
+    - name: raw
+      port: 2883
+      upstream: {host: echo.waf-e2e.svc.cluster.local, port: 8080}
 proxy:
   replicas: 1
   podDisruptionBudget:
@@ -12,6 +18,11 @@ proxy:
   resources:
     requests: {cpu: 50m, memory: 64Mi}
 crowdsec:
+  # Behavioral detection from the proxy access logs (kind uses containerd).
+  agent:
+    enabled: true
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
   appsec:
     replicas: 1
     resources:
