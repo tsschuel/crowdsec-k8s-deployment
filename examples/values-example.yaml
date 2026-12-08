@@ -16,6 +16,39 @@ crs:
 tls:
   secretName: waf-frontend-tls       # kubernetes.io/tls Secret in the release namespace
   # minVersion: VersionTLS13         # TLS 1.2 and 1.3 by default; post-quantum hybrid key exchange is on by default
+  # maxVersion: ""                   # empty = newest supported (TLS 1.3)
+  #
+  # Cipher suites apply to TLS 1.2 only. TLS 1.3 always offers TLS_AES_128_GCM_SHA256,
+  # TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256 (Go does not let you change them).
+  # A list you set replaces the chart default entirely; the order is ignored (Go picks).
+  # The chart rejects unknown names and TLS 1.3 suite names. [] = Traefik/Go default set.
+  # cipherSuites:                    # chart default: ECDHE + AEAD only
+  #   - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+  #   - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+  #   - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+  #   - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+  #   - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  #   - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  #
+  # Key exchange groups. Hybrid post-quantum (ML-KEM) groups are used with TLS 1.3 clients
+  # that support them; other clients fall back to a classical group. Order is ignored.
+  # Allowed: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024,
+  #          X25519, CurveP256, CurveP384, CurveP521. [] = Go default.
+  # curvePreferences:                # chart default
+  #   - X25519MLKEM768
+  #   - SecP256r1MLKEM768
+  #   - SecP384r1MLKEM1024
+  #   - X25519
+  #   - CurveP256
+  #   - CurveP384
+  #
+  # Example: require post-quantum key exchange (clients without ML-KEM support fail the handshake).
+  # Leaving out the classical groups needs minVersion: VersionTLS13; the chart enforces this.
+  # minVersion: VersionTLS13
+  # curvePreferences:
+  #   - X25519MLKEM768
+  #   - SecP256r1MLKEM768
+  #   - SecP384r1MLKEM1024
 
 route:
   rule: "Host(`api.example.com`)"
