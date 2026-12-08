@@ -363,8 +363,42 @@ helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.1
 kubectl -n waf get pods -w
 ```
 
-Expected pods: `waf-crowdsec-waf-proxy-*`, `waf-appsec-*`, `waf-lapi-*`. The proxy becomes ready once its
-config and certificates are mounted; AppSec registers itself with the LAPI on first start (allow a minute).
+The proxy becomes ready once its config and certificates are mounted; AppSec registers itself with the LAPI on first start
+(allow a minute).
+
+### Expected pods
+
+With the release name `waf` and default values, a healthy installation looks like this (`kubectl -n waf get pods`):
+
+```
+NAME                                      READY   STATUS    RESTARTS   AGE
+waf-crowdsec-waf-proxy-7c9d8f6b5-2xkqp    1/1     Running   0          5m
+waf-crowdsec-waf-proxy-7c9d8f6b5-h8mzn    1/1     Running   0          5m
+waf-appsec-6b7f9c8d4-9tqwl                1/1     Running   0          5m
+waf-appsec-6b7f9c8d4-xr2vd                1/1     Running   0          5m
+waf-lapi-5d8c7b9f6-kp4zs                  1/1     Running   0          5m
+```
+
+| Pod | Kind | Count | Role |
+|---|---|---|---|
+| `waf-crowdsec-waf-proxy-*` | Deployment | `proxy.replicas` (2), or between `proxy.autoscaling.minReplicas` and `maxReplicas` | Traefik with the bouncer plugin: terminates TLS, asks AppSec, forwards to the upstream |
+| `waf-appsec-*` | Deployment | `crowdsec.appsec.replicas` (2) | CrowdSec AppSec: evaluates each request against the CRS, virtual patching and custom rules |
+| `waf-lapi-*` | Deployment | 1 | CrowdSec Local API: stores alerts and decisions (SQLite on a PVC), holds the bouncer key |
+| `waf-agent-*` | DaemonSet | one per node, only with `crowdsec.agent.enabled: true` | Reads the proxy access logs and raises behavioral alerts |
+
+What "working" means:
+
+- Every pod is `1/1 Running`. Each pod has a single container. AppSec and agent pods first run the init container
+  `wait-for-lapi-and-register` and show `Init:0/1` until the LAPI answers and registers them. That is normal for the first minute.
+- `RESTARTS` stays at 0. A count that keeps rising points to a crash loop: check `kubectl -n waf logs <pod> --previous`.
+- No `Job` pods are left over. With the default LAPI config volume the subchart creates no registration jobs. With
+  `crowdsec.lapi.persistentVolume.config.enabled: false` it runs `waf-capi-register-job` and `waf-lapi-cscli-register-job`
+  as install hooks; they are deleted when they succeed.
+- The LAPI PVCs are `Bound`: `kubectl -n waf get pvc` shows the data and config volumes of `waf-lapi`.
+- With the agent enabled, `kubectl -n waf get ds waf-agent` shows `DESIRED` equal to `READY`. Nodes that the agent cannot be
+  scheduled on (taints) are left out of `DESIRED`, so make sure every node that runs a proxy pod is covered.
+
+With a different release name, replace the `waf-` prefix. The proxy name follows `nameOverride` / `fullnameOverride`.
 
 Find the address of the proxy:
 
