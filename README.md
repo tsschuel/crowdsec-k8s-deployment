@@ -36,7 +36,7 @@ docker login harbor.monitor.c8y.io
 helm registry login harbor.monitor.c8y.io
 
 make help                 # list targets
-make release version=0.2.0
+make release version=0.2.1
 ```
 
 `make release` lints the chart, pushes multi-arch images, and pushes the chart as an OCI artifact.
@@ -358,7 +358,7 @@ for the TLS error, most often `x509: certificate is valid for ...` (wrong `serve
 ## 5. Install
 
 ```sh
-helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.0 \
+helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.1 \
   -n waf -f my-values.yaml
 kubectl -n waf get pods -w
 ```
@@ -401,7 +401,7 @@ In `block` mode the attack requests return `403`.
 3. Switch:
 
    ```sh
-   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.0 \
+   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.1 \
      -n waf -f my-values.yaml --set waf.mode=block
    kubectl -n waf rollout restart deploy/waf-appsec
    ```
