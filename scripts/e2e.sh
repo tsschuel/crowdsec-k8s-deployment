@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test on kind: deploys the chart in detect mode, checks that attacks are logged but allowed,
 # upgrades to block mode, checks that attacks and a custom rule are blocked, that WebSocket upgrades work,
-# and that the raw TCP passthrough port forwards traffic without WAF inspection.
+# that the raw TCP passthrough port forwards traffic without WAF inspection, and that PROXY protocol ports
+# pass the client address on (HTTPS: to the WAF and the upstream; TCP: removed, or sent on to the upstream).
 #
 # Env: CLUSTER (kind cluster name), NS, REL, IMG_TRAEFIK, IMG_CROWDSEC, CROWDSEC_VERSION, TAG, KEEP=1 to keep the cluster.
 set -euo pipefail
@@ -14,6 +15,9 @@ IMG_TRAEFIK=${IMG_TRAEFIK:-local/crowdsec-waf-traefik}
 IMG_CROWDSEC=${IMG_CROWDSEC:-local/crowdsec-waf-crowdsec}
 LOCAL_PORT=${LOCAL_PORT:-18443}
 LOCAL_TCP_PORT=${LOCAL_TCP_PORT:-12883}
+LOCAL_PP_PORT=${LOCAL_PP_PORT:-18444}          # -> 444, HTTPS with PROXY protocol
+LOCAL_TCP_PP_PORT=${LOCAL_TCP_PP_PORT:-12884}  # -> 2884, TCP with PROXY protocol, header removed
+LOCAL_LOOP_PP_PORT=${LOCAL_LOOP_PP_PORT:-12886} # -> 2886, TCP with PROXY protocol, sent on to 8444
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
 PF_PID=""
@@ -43,6 +47,13 @@ ws_status() { # first status line of a WebSocket upgrade handshake
     -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
     "https://localhost:$LOCAL_PORT/.ws" 2>/dev/null | head -1 | tr -d '\r' || true
 }
+# PROXY protocol requests: curl sends a PROXY v1 header with the given client address (curl 8.2+).
+pp_status() { status --haproxy-protocol --haproxy-clientip "$1" "$2"; }      # pp_status <client-ip> <url>
+pp_body() { curl -sk --max-time 10 --haproxy-protocol --haproxy-clientip "$1" "$2" 2>/dev/null || true; }
+PP_TESTS=1
+if ! curl --help all 2>/dev/null | grep -q -- "--haproxy-clientip"; then
+  PP_TESTS=0; echo "NOTE: local curl ($(curl --version | head -1 | cut -d' ' -f2)) has no --haproxy-clientip (needs 8.2+): PROXY protocol checks are skipped"
+fi
 find_deploy() { k get deploy -o name | grep -- "$1" | head -1 | sed 's|.*/||'; }
 
 echo "== cluster"
@@ -78,7 +89,8 @@ deploy() { # deploy <mode>
 
 portforward() {
   [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
-  k port-forward "svc/$(k get svc -o name | grep -- 'proxy$' | sed 's|.*/||')" "$LOCAL_PORT:443" "$LOCAL_TCP_PORT:2883" >/dev/null 2>&1 &
+  k port-forward "svc/$(k get svc -o name | grep -- 'proxy$' | sed 's|.*/||')" "$LOCAL_PORT:443" "$LOCAL_TCP_PORT:2883" \
+    "$LOCAL_PP_PORT:444" "$LOCAL_TCP_PP_PORT:2884" "$LOCAL_LOOP_PP_PORT:2886" >/dev/null 2>&1 &
   PF_PID=$!
   for _ in $(seq 1 30); do
     [ "$(status "https://localhost:$LOCAL_PORT/")" != "000" ] && return 0
@@ -91,6 +103,7 @@ URL="https://localhost:$LOCAL_PORT"
 SQLI="$URL/?id=1%27%20OR%20%271%27=%271"
 TRAVERSAL="$URL/../../etc/passwd"
 TCP_URL="http://localhost:$LOCAL_TCP_PORT"   # plain HTTP over the raw TCP passthrough port
+PP_URL="https://localhost:$LOCAL_PP_PORT"
 
 echo "== deploy (detect mode)"
 deploy detect
@@ -120,6 +133,20 @@ done
 if [ -n "$parsed" ]; then ok "agent parses proxy access logs ($parsed)"; else nok "agent parsed no proxy access log lines"; fi
 ws=$(ws_status); case "$ws" in *101*) ok "WebSocket upgrade ($ws)";; *) nok "WebSocket upgrade (got '$ws')";; esac
 
+echo "== PROXY protocol: the client address from the header is used"
+if [ "$PP_TESTS" = 1 ]; then
+  if pp_body 203.0.113.10 "$PP_URL/" | grep -qi "^x-real-ip: 203.0.113.10"; then
+    ok "HTTPS port 444: upstream sees the client address from the header"
+  else nok "HTTPS port 444: upstream does not see 203.0.113.10 as X-Real-Ip"; fi
+  if k logs "deploy/$(find_deploy proxy)" --tail=200 | grep -q "203.0.113.10"; then ok "HTTPS port 444: access log shows the client address"
+  else nok "HTTPS port 444: client address missing in the access log"; fi
+  check "PROXY header on 443 is not accepted" 000 "$(pp_status 203.0.113.10 "$URL/")"
+  check "TCP port 2884: header removed before the upstream" 200 "$(pp_status 203.0.113.11 "http://localhost:$LOCAL_TCP_PP_PORT/")"
+  if pp_body 203.0.113.12 "https://localhost:$LOCAL_LOOP_PP_PORT/" | grep -qi "^x-real-ip: 203.0.113.12"; then
+    ok "TCP port 2886: PROXY header sent on to the upstream with the client address"
+  else nok "TCP port 2886: client address 203.0.113.12 did not reach the upstream"; fi
+fi
+
 echo "== upgrade to block mode"
 deploy block
 portforward
@@ -141,6 +168,21 @@ check "SQL injection blocked"     403 "$(status "$SQLI")"
 check "path traversal blocked"    403 "$(status --path-as-is "$TRAVERSAL")"
 check "custom rule /debug blocked" 403 "$(status "$URL/debug")"
 ws=$(ws_status); case "$ws" in *101*) ok "WebSocket upgrade ($ws)";; *) nok "WebSocket upgrade (got '$ws')";; esac
+
+echo "== block mode: decisions apply to the client address from the PROXY header"
+if [ "$PP_TESTS" = 1 ]; then
+  k exec "deploy/$(find_deploy lapi)" -- cscli decisions add -i 203.0.113.66 -d 10m -R e2e-proxy-protocol >/dev/null
+  banned=""
+  for _ in $(seq 1 15); do
+    banned=$(pp_status 203.0.113.66 "$PP_URL/")
+    [ "$banned" = 403 ] && break
+    sleep 2
+  done
+  check "banned client address via PROXY header" 403 "$banned"
+  check "other client address via PROXY header" 200 "$(pp_status 203.0.113.67 "$PP_URL/")"
+  check "direct request while the ban is active" 200 "$(status "$URL/")"
+  k exec "deploy/$(find_deploy lapi)" -- cscli decisions delete -i 203.0.113.66 >/dev/null || true
+fi
 
 echo "== TLS: post-quantum hybrid key exchange, classical fallback"
 tls_group() { # tls_group <group>: the key exchange group the proxy negotiated, empty on failure

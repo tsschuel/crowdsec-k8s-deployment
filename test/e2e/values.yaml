@@ -5,12 +5,27 @@ upstream:
   host: echo.waf-e2e.svc.cluster.local
   port: 8080
   scheme: http
-# Raw TCP passthrough to the same echo backend: plain HTTP over this port must bypass the WAF.
+waf:
+  updateIntervalSeconds: 5   # pick up the test decision quickly (PROXY protocol ban check)
+# PROXY protocol ports. kubectl port-forward connects from 127.0.0.1 inside the pod, and so does the
+# "loop" entry below, so that is the trusted source.
+proxyProtocol:
+  trustedIPs: ["127.0.0.1/32"]
+  https: {enabled: true, port: 444, containerPort: 8444}
 tcpPassthrough:
   ports:
+    # Raw TCP passthrough to the same echo backend: plain HTTP over this port must bypass the WAF.
+    # 2884 takes a PROXY header and must remove it before forwarding.
     - name: raw
       port: 2883
       upstream: {host: echo.waf-e2e.svc.cluster.local, port: 8080}
+      proxyProtocol: {port: 2884}
+    # Sends a PROXY v2 header to the proxy's own PROXY protocol HTTPS port in the same pod, so the echo
+    # backend shows whether the client address from the incoming header reached the upstream.
+    - name: loop
+      port: 2885
+      upstream: {host: 127.0.0.1, port: 8444, proxyProtocol: {version: 2}}
+      proxyProtocol: {port: 2886}
 proxy:
   replicas: 1
   podDisruptionBudget:

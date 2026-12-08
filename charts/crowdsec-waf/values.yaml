@@ -153,11 +153,39 @@ tcpPassthrough:
     #   upstream:
     #     host: mqtt.my-namespace.svc.cluster.local
     #     port: 1883            # optional, defaults to port
+    #     # Optional: send a PROXY header so the upstream sees the client IP. Applies to every
+    #     # connection of this entry (direct and PROXY protocol port); the upstream port must expect it.
+    #     proxyProtocol: {version: 2}   # 1 or 2
+    #   # Optional: an extra public port that expects a PROXY header (see proxyProtocol below) and
+    #   # forwards to the same upstream. Its port name is "<name>-pp", so name is max 12 chars.
+    #   proxyProtocol:
+    #     port: 1884
+    #     containerPort: 1884   # optional, defaults to port; must be >= 1024
   # -- Timeouts on the TCP entry points. Go duration strings, "0s" = no timeout. Keep them at 0s for
   #    long-lived connections; a value cuts connections that are idle for that long.
   timeouts:
     read: 0s
     write: 0s
+
+# PROXY protocol (v1 and v2) on extra incoming ports, for a TCP proxy in front that passes on the
+# client address in a PROXY header, such as Cloudflare Spectrum. The usual ports stay as they are:
+# direct clients use 443, the TCP proxy uses proxyProtocol.https.port, and both reach the same router,
+# WAF and upstream. TCP passthrough entries get their own PROXY protocol port with
+# tcpPassthrough.ports[].proxyProtocol.
+proxyProtocol:
+  # -- Source addresses (IP or CIDR) whose PROXY header is used. Required when any PROXY protocol port is
+  #    enabled. This is the TCP source address the proxy sees, e.g. the Cloudflare ranges
+  #    (https://www.cloudflare.com/ips-v4 and /ips-v6) behind an NLB that keeps the source address.
+  #    Connections from other sources are handled as direct connections (their header is not parsed).
+  #    A source in the list may also connect without a header.
+  trustedIPs: []
+  https:
+    # -- Add an HTTPS port that expects a PROXY header.
+    enabled: false
+    # -- Public port on the proxy Service.
+    port: 444
+    # -- Port the proxy listens on (>= 1024).
+    containerPort: 8444
 
 # Generated bouncer API key shared by the proxy and CrowdSec LAPI.
 # The name must match crowdsec.lapi.env[BOUNCER_KEY_traefik] below (subchart values cannot be templated).

@@ -44,10 +44,16 @@ spec:
             - --configFile=/etc/traefik/static/traefik.yml
           ports:
             - {name: websecure, containerPort: 8443}
+            {{- if .Values.proxyProtocol.https.enabled }}
+            - {name: websecure-pp, containerPort: {{ .Values.proxyProtocol.https.containerPort | int }}}
+            {{- end }}
             - {name: metrics, containerPort: 9100}
             - {name: ping, containerPort: 8082}
-            {{- range .Values.tcpPassthrough.ports }}
-            - {name: {{ .name }}, containerPort: {{ default .port .containerPort }}}
+            {{- range $p := .Values.tcpPassthrough.ports }}
+            - {name: {{ $p.name }}, containerPort: {{ default $p.port $p.containerPort }}}
+            {{- with $p.proxyProtocol }}
+            - {name: {{ $p.name }}-pp, containerPort: {{ default .port .containerPort }}}
+            {{- end }}
             {{- end }}
           readinessProbe:
             httpGet: {path: /ping, port: ping}
