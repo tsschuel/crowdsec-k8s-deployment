@@ -74,14 +74,14 @@ tcpPassthrough:
   # - name: mqtts
   #   port: 8883
   #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 8883}
-  #   proxyProtocol: {port: 8884}      # optional: same upstream behind Cloudflare Spectrum
+  #   proxyProtocol: true              # optional: accept PROXY headers, e.g. from Cloudflare Spectrum
 
 # --- PROXY protocol, e.g. behind Cloudflare Spectrum (optional) --------------
-# Extra ports that take the client address from a PROXY header; 443 stays for direct clients.
+# Switched on per port (proxy.service.proxyProtocol, tcpPassthrough.ports[].proxyProtocol). The header is
+# read only from trustedIPs; direct clients keep using the same ports.
 proxyProtocol:
-  https:
-    enabled: false        # true = port 444 with PROXY protocol, same WAF and upstream as 443
-  # trustedIPs:           # required when enabled: Cloudflare ranges, https://www.cloudflare.com/ips
+  # Required when a port has it on. For Cloudflare, replace [] with the list below (https://www.cloudflare.com/ips).
+  trustedIPs: []
   #   - 173.245.48.0/20
   #   - 103.21.244.0/22
   #   - 103.22.200.0/22
@@ -111,6 +111,8 @@ proxy:
   trustedIPs: ["10.0.0.0/8"]         # source ranges of your load balancer / ingress
   service:
     type: LoadBalancer
+    port: 443                        # public HTTPS port (containerPort: 8443 = port in the pod)
+    proxyProtocol: false             # true = 443 also accepts PROXY headers from proxyProtocol.trustedIPs
   autoscaling:
     enabled: false
     minReplicas: 2

@@ -35,28 +35,20 @@ data:
         addServicesLabels: true
     entryPoints:
       websecure:
-        address: ":8443"
+        address: ":{{ .Values.proxy.service.containerPort | int }}"
         {{- include "crowdsec-waf.websecureEntryPoint" . | nindent 8 }}
-      {{- if .Values.proxyProtocol.https.enabled }}
-      # HTTPS from a TCP proxy that sends a PROXY header (e.g. Cloudflare Spectrum). Same router, WAF and upstream.
-      websecure-pp:
-        address: ":{{ .Values.proxyProtocol.https.containerPort | int }}"
-        {{- include "crowdsec-waf.websecureEntryPoint" . | nindent 8 }}
+        {{- if .Values.proxy.service.proxyProtocol }}
         {{- include "crowdsec-waf.proxyProtocolEntryPoint" . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       {{- range $p := .Values.tcpPassthrough.ports }}
       # Raw TCP passthrough, no WAF.
       tcp-{{ $p.name }}:
         address: ":{{ default $p.port $p.containerPort }}"
         {{- include "crowdsec-waf.tcpEntryPoint" $ | nindent 8 }}
-      {{- with $p.proxyProtocol }}
-      # Same upstream, for a TCP proxy that sends a PROXY header. Traefik removes the header; the upstream
-      # only gets one if upstream.proxyProtocol is set.
-      tcp-{{ $p.name }}-pp:
-        address: ":{{ default .port .containerPort }}"
-        {{- include "crowdsec-waf.tcpEntryPoint" $ | nindent 8 }}
+        {{- if $p.proxyProtocol }}
+        # Traefik removes the PROXY header; the upstream only gets one if upstream.proxyProtocol is set.
         {{- include "crowdsec-waf.proxyProtocolEntryPoint" $ | nindent 8 }}
-      {{- end }}
+        {{- end }}
       {{- end }}
       metrics:
         address: ":9100"
@@ -74,7 +66,7 @@ data:
     http:
       routers:
         api:
-          entryPoints: [websecure{{ if .Values.proxyProtocol.https.enabled }}, websecure-pp{{ end }}]
+          entryPoints: [websecure]
           rule: {{ .Values.route.rule | quote }}
           service: upstream
           middlewares: [crowdsec]
@@ -128,7 +120,7 @@ data:
       routers:
         {{- range . }}
         tcp-{{ .name }}:
-          entryPoints: [tcp-{{ .name }}{{ if .proxyProtocol }}, tcp-{{ .name }}-pp{{ end }}]
+          entryPoints: [tcp-{{ .name }}]
           rule: "HostSNI(`*`)"
           service: tcp-{{ .name }}
         {{- end }}

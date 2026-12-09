@@ -27,14 +27,14 @@ Check:  kubectl -n {{ .Release.Namespace }} exec ds/{{ .Release.Name }}-agent --
 Agent (behavioral detection): disabled. Enable with crowdsec.agent.enabled=true.
 {{- end }}
 
-Proxy service:  {{ include "crowdsec-waf.proxyName" . }}:{{ .Values.proxy.service.port }}
-{{- if .Values.proxyProtocol.https.enabled }}
-PROXY protocol: :{{ .Values.proxyProtocol.https.port }} (HTTPS, same WAF and upstream as :{{ .Values.proxy.service.port }}), header trusted from {{ join ", " .Values.proxyProtocol.trustedIPs }}
+Proxy service:  {{ include "crowdsec-waf.proxyName" . }}:{{ .Values.proxy.service.port }}{{ if .Values.proxy.service.proxyProtocol }} (accepts PROXY protocol){{ end }}
+{{- if include "crowdsec-waf.proxyProtocolUsed" . }}
+PROXY protocol: header trusted from {{ join ", " .Values.proxyProtocol.trustedIPs }}; other sources connect directly
 {{- end }}
 {{- with .Values.tcpPassthrough.ports }}
 TCP passthrough (not inspected by the WAF):
 {{- range . }}
-  :{{ .port }}{{ with .proxyProtocol }} and :{{ .port }} (PROXY protocol){{ end }} -> {{ .upstream.host }}:{{ default .port .upstream.port }}{{ with .upstream.proxyProtocol }} (sends PROXY v{{ default 2 .version }}){{ end }}
+  :{{ .port }}{{ if .proxyProtocol }} (accepts PROXY protocol){{ end }} -> {{ .upstream.host }}:{{ default .port .upstream.port }}{{ with .upstream.proxyProtocol }} (sends PROXY v{{ default 2 .version }}){{ end }}
 {{- end }}
 {{- end }}
 AppSec/CRS tuning or custom rule changes need: kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ .Release.Name }}-appsec

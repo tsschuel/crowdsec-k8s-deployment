@@ -128,22 +128,16 @@ app.kubernetes.io/component: waf-proxy
 {{- end }}
 {{- end }}
 
-{{/* Validate the proxy ports: tcpPassthrough.ports and the PROXY protocol ports. Names and ports must be
-     unique and must not clash with the proxy's own ports. */}}
+{{/* Validate the HTTPS port and tcpPassthrough.ports. Names and ports must be unique and must not clash with the proxy's own ports. */}}
 {{- define "crowdsec-waf.validatePorts" -}}
-{{- $names := list "https" "websecure" "metrics" "ping" "https-pp" "websecure-pp" }}
-{{- $ports := list (.Values.proxy.service.port | int) }}
-{{- $containerPorts := list 8443 9100 8082 }}
-{{- $pp := .Values.proxyProtocol }}
-{{- if $pp.https.enabled }}
-{{- $port := required "proxyProtocol.https.port is required" $pp.https.port | int }}
-{{- if has $port $ports }}{{ fail (printf "proxyProtocol.https.port %d is already used by the proxy Service" $port) }}{{ end }}
-{{- $ports = append $ports $port }}
-{{- $cport := required "proxyProtocol.https.containerPort is required" $pp.https.containerPort | int }}
-{{- if lt $cport 1024 }}{{ fail (printf "proxyProtocol.https.containerPort %d must be >= 1024 (the proxy runs as non-root)" $cport) }}{{ end }}
-{{- if has $cport $containerPorts }}{{ fail (printf "proxyProtocol.https.containerPort %d is already used in the proxy pod" $cport) }}{{ end }}
-{{- $containerPorts = append $containerPorts $cport }}
-{{- end }}
+{{- $names := list "https" "websecure" "metrics" "ping" }}
+{{- $port := required "proxy.service.port is required" .Values.proxy.service.port | int }}
+{{- if or (lt $port 1) (gt $port 65535) }}{{ fail (printf "proxy.service.port %d must be between 1 and 65535" $port) }}{{ end }}
+{{- $ports := list $port }}
+{{- $cport := required "proxy.service.containerPort is required" .Values.proxy.service.containerPort | int }}
+{{- if or (lt $cport 1024) (gt $cport 65535) }}{{ fail (printf "proxy.service.containerPort %d must be between 1024 and 65535 (the proxy runs as non-root)" $cport) }}{{ end }}
+{{- if has $cport (list 9100 8082) }}{{ fail (printf "proxy.service.containerPort %d is used by the proxy's metrics (9100) or ping (8082) port" $cport) }}{{ end }}
+{{- $containerPorts := list $cport 9100 8082 }}
 {{- range $i, $p := .Values.tcpPassthrough.ports }}
 {{- $ctx := printf "tcpPassthrough.ports[%d]" $i }}
 {{- $name := required (printf "%s.name is required" $ctx) $p.name | toString }}
@@ -160,48 +154,40 @@ app.kubernetes.io/component: waf-proxy
 {{- if not $p.upstream }}{{ fail (printf "%s.upstream.host is required" $ctx) }}{{ end }}
 {{- required (printf "%s.upstream.host is required" $ctx) $p.upstream.host | quote | trunc 0 }}
 {{- with $p.upstream.proxyProtocol }}
+{{- if not (kindIs "map" .) }}{{ fail (printf "%s.upstream.proxyProtocol must be a map, e.g. {version: 2}" $ctx) }}{{ end }}
 {{- if not (has (toString (default 2 .version)) (list "1" "2")) }}{{ fail (printf "%s.upstream.proxyProtocol.version must be 1 or 2" $ctx) }}{{ end }}
 {{- end }}
-{{- with $p.proxyProtocol }}
-{{- $ppName := printf "%s-pp" $name }}
-{{- if gt (len $ppName) 15 }}{{ fail (printf "%s.name %q is too long with proxyProtocol: the port name %q must be max 15 chars, so name is max 12" $ctx $name $ppName) }}{{ end }}
-{{- if has $ppName $names }}{{ fail (printf "%s: port name %q (for proxyProtocol) is reserved or used twice" $ctx $ppName) }}{{ end }}
-{{- $names = append $names $ppName }}
-{{- $port := required (printf "%s.proxyProtocol.port is required" $ctx) .port | int }}
-{{- if has $port $ports }}{{ fail (printf "%s.proxyProtocol.port %d is already used by the proxy Service" $ctx $port) }}{{ end }}
-{{- $ports = append $ports $port }}
-{{- $cport := default .port .containerPort | int }}
-{{- if lt $cport 1024 }}{{ fail (printf "%s.proxyProtocol.containerPort %d must be >= 1024 (the proxy runs as non-root); set containerPort" $ctx $cport) }}{{ end }}
-{{- if has $cport $containerPorts }}{{ fail (printf "%s.proxyProtocol.containerPort %d is already used in the proxy pod" $ctx $cport) }}{{ end }}
-{{- $containerPorts = append $containerPorts $cport }}
-{{- end }}
+{{- if not (kindIs "bool" (default false $p.proxyProtocol)) }}{{ fail (printf "%s.proxyProtocol must be true or false" $ctx) }}{{ end }}
 {{- end }}
 {{- end }}
 
 {{/* True if any port expects a PROXY header. */}}
 {{- define "crowdsec-waf.proxyProtocolUsed" -}}
-{{- $used := .Values.proxyProtocol.https.enabled }}
-{{- range .Values.tcpPassthrough.ports }}{{ if .proxyProtocol }}{{ $used = true }}{{ end }}{{ end }}
+{{- $used := .Values.proxy.service.proxyProtocol }}
+{{- range .Values.tcpPassthrough.ports }}{{ if eq (toString .proxyProtocol) "true" }}{{ $used = true }}{{ end }}{{ end }}
 {{- if $used }}true{{ end }}
 {{- end }}
 
-{{/* PROXY protocol: trusted sources are required, and the load balancer must not add its own header. */}}
+{{/* PROXY protocol: flags are bools, trusted sources are required, the load balancer must not add its own
+     header, and the HTTP upstream cannot receive one. */}}
 {{- define "crowdsec-waf.validateProxyProtocol" -}}
+{{- if not (kindIs "bool" (default false .Values.proxy.service.proxyProtocol)) }}{{ fail "proxy.service.proxyProtocol must be true or false" }}{{ end }}
+{{- if hasKey .Values.upstream "proxyProtocol" }}{{ fail "upstream.proxyProtocol is not supported: Traefik cannot send a PROXY header to an HTTP upstream. The upstream gets the client address in X-Forwarded-For and X-Real-Ip. Use tcpPassthrough.ports[].upstream.proxyProtocol for TCP upstreams" }}{{ end }}
 {{- if include "crowdsec-waf.proxyProtocolUsed" . }}
 {{- $trusted := .Values.proxyProtocol.trustedIPs }}
-{{- if not $trusted }}{{ fail "proxyProtocol.trustedIPs is required when a PROXY protocol port is enabled: list the source addresses of the TCP proxy in front (e.g. the Cloudflare ranges)" }}{{ end }}
+{{- if not $trusted }}{{ fail "proxyProtocol.trustedIPs is required when a port has PROXY protocol switched on: list the source addresses of the TCP proxy in front (e.g. the Cloudflare ranges)" }}{{ end }}
 {{- range $trusted }}
 {{- $ip := toString . }}
 {{- if not (regexMatch "^[0-9a-fA-F:.]+(/[0-9]{1,3})?$" $ip) }}{{ fail (printf "proxyProtocol.trustedIPs: %q is not an IP address or CIDR" $ip) }}{{ end }}
 {{- if has $ip (list "0.0.0.0/0" "::/0") }}{{ fail (printf "proxyProtocol.trustedIPs: %q would let any client set its own address in a PROXY header and bypass CrowdSec decisions; list the TCP proxy's source ranges" $ip) }}{{ end }}
 {{- end }}
 {{- range $k, $v := .Values.proxy.service.annotations }}
-{{- if hasSuffix "/aws-load-balancer-proxy-protocol" $k }}{{ fail (printf "proxy.service.annotations: %s makes the load balancer add its own PROXY header, which cannot be combined with proxyProtocol (the proxy would see the load balancer as the client, and direct ports would break). Remove the annotation; the TCP proxy in front sends the header through the load balancer" $k) }}{{ end }}
+{{- if hasSuffix "/aws-load-balancer-proxy-protocol" $k }}{{ fail (printf "proxy.service.annotations: %s makes the load balancer add its own PROXY header, which cannot be combined with proxyProtocol (the proxy would see the load balancer as the client, and ports without PROXY protocol would break). Remove the annotation; the TCP proxy in front sends the header through the load balancer" $k) }}{{ end }}
 {{- end }}
 {{- end }}
 {{- end }}
 
-{{/* Entry point settings shared by websecure and websecure-pp. */}}
+{{/* Entry point settings of websecure. */}}
 {{- define "crowdsec-waf.websecureEntryPoint" -}}
 transport:
   respondingTimeouts:

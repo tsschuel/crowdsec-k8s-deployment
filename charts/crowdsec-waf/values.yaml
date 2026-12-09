@@ -76,7 +76,13 @@ proxy:
     shutdownGrace: 60s
   service:
     type: ClusterIP
+    # -- Public HTTPS port on the Service.
     port: 443
+    # -- Port the proxy listens on for HTTPS in the pod (>= 1024, the proxy runs as non-root).
+    containerPort: 8443
+    # -- Accept a PROXY header (v1 or v2) on this port from proxyProtocol.trustedIPs, e.g. from Cloudflare
+    #    Spectrum. Other sources connect as before, so direct clients keep using the same port.
+    proxyProtocol: false
     annotations: {}
   podAnnotations: {}
   nodeSelector: {}
@@ -141,6 +147,8 @@ upstream:
     key: ca.crt
   # -- Secret (kubernetes.io/tls) with a client certificate for mTLS to the upstream. Optional.
   clientCertSecret: ""
+  # The upstream gets the client address in X-Forwarded-For and X-Real-Ip. Traefik cannot send a PROXY
+  # header to an HTTP upstream, so upstream.proxyProtocol is refused; TCP passthrough upstreams support it.
 
 # Additional public ports forwarded as raw TCP to their own upstream. Bytes are passed through
 # unchanged: no TLS termination, no WAF/CrowdSec inspection, no protocol handling. TLS on such a port
@@ -153,39 +161,28 @@ tcpPassthrough:
     #   upstream:
     #     host: mqtt.my-namespace.svc.cluster.local
     #     port: 1883            # optional, defaults to port
-    #     # Optional: send a PROXY header so the upstream sees the client IP. Applies to every
-    #     # connection of this entry (direct and PROXY protocol port); the upstream port must expect it.
+    #     # Optional: send a PROXY header so the upstream sees the client IP. The upstream port must
+    #     # expect it on every connection.
     #     proxyProtocol: {version: 2}   # 1 or 2
-    #   # Optional: an extra public port that expects a PROXY header (see proxyProtocol below) and
-    #   # forwards to the same upstream. Its port name is "<name>-pp", so name is max 12 chars.
-    #   proxyProtocol:
-    #     port: 1884
-    #     containerPort: 1884   # optional, defaults to port; must be >= 1024
+    #   # Optional: accept a PROXY header on this port from proxyProtocol.trustedIPs (see below).
+    #   proxyProtocol: false
   # -- Timeouts on the TCP entry points. Go duration strings, "0s" = no timeout. Keep them at 0s for
   #    long-lived connections; a value cuts connections that are idle for that long.
   timeouts:
     read: 0s
     write: 0s
 
-# PROXY protocol (v1 and v2) on extra incoming ports, for a TCP proxy in front that passes on the
-# client address in a PROXY header, such as Cloudflare Spectrum. The usual ports stay as they are:
-# direct clients use 443, the TCP proxy uses proxyProtocol.https.port, and both reach the same router,
-# WAF and upstream. TCP passthrough entries get their own PROXY protocol port with
-# tcpPassthrough.ports[].proxyProtocol.
+# PROXY protocol (v1 and v2) on incoming ports, for a TCP proxy in front that passes on the client
+# address in a PROXY header, such as Cloudflare Spectrum. Switched on per port: proxy.service.proxyProtocol
+# for HTTPS and tcpPassthrough.ports[].proxyProtocol for TCP. The header is read only from trustedIPs;
+# other sources connect as direct clients on the same port.
 proxyProtocol:
-  # -- Source addresses (IP or CIDR) whose PROXY header is used. Required when any PROXY protocol port is
-  #    enabled. This is the TCP source address the proxy sees, e.g. the Cloudflare ranges
+  # -- Source addresses (IP or CIDR) whose PROXY header is used. Required when any port has PROXY protocol
+  #    switched on. This is the TCP source address the proxy sees, e.g. the Cloudflare ranges
   #    (https://www.cloudflare.com/ips-v4 and /ips-v6) behind an NLB that keeps the source address.
   #    Connections from other sources are handled as direct connections (their header is not parsed).
   #    A source in the list may also connect without a header.
   trustedIPs: []
-  https:
-    # -- Add an HTTPS port that expects a PROXY header.
-    enabled: false
-    # -- Public port on the proxy Service.
-    port: 444
-    # -- Port the proxy listens on (>= 1024).
-    containerPort: 8444
 
 # Generated bouncer API key shared by the proxy and CrowdSec LAPI.
 # The name must match crowdsec.lapi.env[BOUNCER_KEY_traefik] below (subchart values cannot be templated).
