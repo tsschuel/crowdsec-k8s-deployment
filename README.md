@@ -10,6 +10,9 @@ client --TLS--> Traefik + bouncer plugin --> AppSec pods (OWASP CRS) --> LAPI
                  upstream service (REST / WebSocket)
 ```
 
+Optionally, the proxy also forwards extra ports as raw TCP to their own upstreams (no WAF), and any port can take the client
+address from a PROXY header, for example behind Cloudflare Spectrum.
+
 | Path | Contents |
 |---|---|
 | `images/traefik` | Traefik with the CrowdSec bouncer plugin baked in |
@@ -159,7 +162,7 @@ proxy:
     # AWS: without this annotation Kubernetes creates a Classic ELB, which hides the client IP.
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-type: nlb
-    proxyProtocol: false             # true = 443 also accepts PROXY headers from proxyProtocol.trustedIPs
+    proxyProtocol: false             # true = the HTTPS port also accepts PROXY headers from proxyProtocol.trustedIPs
   autoscaling:
     enabled: false
     minReplicas: 2
@@ -286,7 +289,7 @@ handshake, so they are less urgent than key exchange.
 
 **Scope:**
 
-- These settings apply to client connections on port 443. TLS 1.0 and 1.1 are not allowed. RC4, 3DES and unknown suite or group
+- These settings apply to client connections on the HTTPS port (`proxy.service.port`, default 443). TLS 1.0 and 1.1 are not allowed. RC4, 3DES and unknown suite or group
   names are rejected by `helm install`.
 - The hop to the upstream (`upstream.scheme: https`) uses Go's client defaults, which also offer X25519MLKEM768 first. It's
   used if the upstream supports it.
@@ -586,13 +589,14 @@ Things to know:
 
 ## Raw TCP passthrough
 
-The proxy can expose extra ports next to 443 and forward them as plain TCP to an upstream of your choice. Use this for
+The proxy can expose extra ports next to the HTTPS port and forward them as plain TCP to an upstream of your choice. Use this for
 protocols other than HTTP, for example MQTT on 1883 and 8883. The bytes are passed through unchanged:
 
 - **No WAF and no CrowdSec.** Traffic on these ports is not inspected, and CrowdSec IP decisions do not apply to it.
 - **No protocol handling.** The proxy does not terminate TLS or parse anything. On a TLS port (for example 8883) the TLS
   session, including client certificates, runs between the client and the upstream. The proxy needs no certificate for it.
-- **Client IP.** The upstream sees the proxy pod as the source address, not the client.
+- **Client IP.** The upstream sees the proxy pod as the source address, not the client, unless the upstream accepts a PROXY
+  header (`upstream.proxyProtocol`). See [PROXY protocol (Cloudflare Spectrum)](#proxy-protocol-cloudflare-spectrum).
 
 ```yaml
 tcpPassthrough:
@@ -618,10 +622,20 @@ tcpPassthrough:
 | `tcpPassthrough.ports[].containerPort` | `port` | Port the proxy listens on. Must be `>= 1024` (the proxy runs as non-root): set it when `port` is below 1024 |
 | `tcpPassthrough.ports[].upstream.host` | required | DNS name of the upstream, e.g. `<service>.<namespace>.svc.cluster.local` |
 | `tcpPassthrough.ports[].upstream.port` | `port` | Port of the upstream |
+| `tcpPassthrough.ports[].upstream.proxyProtocol.version` | empty | `1` or `2`: send a PROXY header with the client address to the upstream |
+| `tcpPassthrough.ports[].proxyProtocol` | `false` | Accept a PROXY header on this port from `proxyProtocol.trustedIPs` |
 | `tcpPassthrough.timeouts.read` / `.write` | `0s` | Timeouts on the TCP entry points. `0s` keeps idle long-lived connections open |
 
-All ports share the proxy Service and its load balancer, so clients use the same host name with a different port.
-On AWS, the NLB gets one listener per port; open the ports in any security group or firewall in front.
+**Exposure.** All ports share the proxy Service, so with `proxy.service.type: LoadBalancer` the cloud load balancer gets one
+listener per port and clients use the same host name with a different port. On AWS, the NLB gets one listener and target group
+per port, forwarding the public `port` to the entry's `containerPort`. `helm upgrade` adds or removes listeners as entries change.
+
+- With the default `ClusterIP`, nothing outside the cluster can reach the ports.
+- An ingress controller in front of a `ClusterIP` Service forwards HTTP and HTTPS only. The passthrough ports need their own TCP
+  forwarding in that controller, which the chart doesn't configure.
+- Open every port in the security groups and firewalls in front, and check the node security groups after the first `helm upgrade`.
+- Behind Cloudflare Spectrum, each port needs its own Spectrum application (see
+  [PROXY protocol (Cloudflare Spectrum)](#proxy-protocol-cloudflare-spectrum)).
 
 Things to know:
 
@@ -638,8 +652,8 @@ Things to know:
 
 A TCP proxy in front of the WAF, such as Cloudflare Spectrum, opens its own connections, so the WAF would see the proxy's
 address as the client. With PROXY protocol the TCP proxy sends the client address in a header at the start of each connection.
-PROXY protocol is switched on per port: on 443 with `proxy.service.proxyProtocol` (the HTTPS port, `proxy.service.port`), and on a TCP passthrough port with
-`tcpPassthrough.ports[].proxyProtocol`. Direct clients and the TCP proxy use the same port: Traefik reads the header only from
+PROXY protocol is switched on per port: on the HTTPS port (`proxy.service.port`, default 443) with `proxy.service.proxyProtocol`,
+and on a TCP passthrough port with `tcpPassthrough.ports[].proxyProtocol`. Direct clients and the TCP proxy use the same port: Traefik reads the header only from
 `proxyProtocol.trustedIPs` and handles every other connection as before. It accepts PROXY protocol v1 and v2.
 
 ```yaml
@@ -648,7 +662,7 @@ proxyProtocol:
 
 proxy:
   service:
-    proxyProtocol: true          # 443: header from trustedIPs, direct clients as before
+    proxyProtocol: true          # HTTPS port: header from trustedIPs, direct clients as before
 
 tcpPassthrough:
   ports:
@@ -701,7 +715,8 @@ would see the Cloudflare address as the client, and ports without PROXY protocol
 
 **Cloudflare Spectrum application** (one per port):
 
-- Protocol TCP, origin the proxy's load balancer hostname and the port (443, 1883, ...), which must have PROXY protocol on.
+- Protocol TCP, origin the proxy's load balancer hostname and the public port (the HTTPS port, 1883, ...), which must have PROXY
+  protocol on.
 - Proxy Protocol v1 or v2.
 - Edge TLS Termination off, so TLS runs end to end and clients get the proxy's certificate and TLS settings, including post-quantum
   key exchange.

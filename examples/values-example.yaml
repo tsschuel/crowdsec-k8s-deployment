@@ -112,7 +112,7 @@ proxy:
   service:
     type: LoadBalancer
     port: 443                        # public HTTPS port (containerPort: 8443 = port in the pod)
-    proxyProtocol: false             # true = 443 also accepts PROXY headers from proxyProtocol.trustedIPs
+    proxyProtocol: false             # true = the HTTPS port also accepts PROXY headers from proxyProtocol.trustedIPs
   autoscaling:
     enabled: false
     minReplicas: 2
