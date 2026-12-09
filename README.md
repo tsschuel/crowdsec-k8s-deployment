@@ -10,6 +10,9 @@ client --TLS--> Traefik + bouncer plugin --> AppSec pods (OWASP CRS) --> LAPI
                  upstream service (REST / WebSocket)
 ```
 
+Optionally, the proxy also forwards extra ports as raw TCP to their own upstreams (no WAF), and any port can take the client
+address from a PROXY header, for example behind Cloudflare Spectrum.
+
 | Path | Contents |
 |---|---|
 | `images/traefik` | Traefik with the CrowdSec bouncer plugin baked in |
@@ -36,7 +39,7 @@ docker login harbor.monitor.c8y.io
 helm registry login harbor.monitor.c8y.io
 
 make help                 # list targets
-make release version=0.2.1
+make release version=0.3.0
 ```
 
 `make release` lints the chart, pushes multi-arch images, and pushes the chart as an OCI artifact.
@@ -118,6 +121,36 @@ tcpPassthrough:
   # - name: mqtts
   #   port: 8883
   #   upstream: {host: mqtt.my-namespace.svc.cluster.local, port: 8883}
+  #   proxyProtocol: true              # optional: accept PROXY headers, e.g. from Cloudflare Spectrum
+
+# --- PROXY protocol, e.g. behind Cloudflare Spectrum (optional) --------------
+# Switched on per port (proxy.service.proxyProtocol, tcpPassthrough.ports[].proxyProtocol). The header is
+# read only from trustedIPs; direct clients keep using the same ports.
+proxyProtocol:
+  # Required when a port has it on. For Cloudflare, replace [] with the list below (https://www.cloudflare.com/ips).
+  trustedIPs: []
+  #   - 173.245.48.0/20
+  #   - 103.21.244.0/22
+  #   - 103.22.200.0/22
+  #   - 103.31.4.0/22
+  #   - 141.101.64.0/18
+  #   - 108.162.192.0/18
+  #   - 190.93.240.0/20
+  #   - 188.114.96.0/20
+  #   - 197.234.240.0/22
+  #   - 198.41.128.0/17
+  #   - 162.158.0.0/15
+  #   - 104.16.0.0/13
+  #   - 104.24.0.0/14
+  #   - 172.64.0.0/13
+  #   - 131.0.72.0/22
+  #   - 2400:cb00::/32
+  #   - 2606:4700::/32
+  #   - 2803:f800::/32
+  #   - 2405:b500::/32
+  #   - 2405:8100::/32
+  #   - 2a06:98c0::/29
+  #   - 2c0f:f248::/32
 
 # --- Proxy -------------------------------------------------------------------
 proxy:
@@ -125,9 +158,11 @@ proxy:
   trustedIPs: ["10.0.0.0/8"]         # source ranges of your load balancer / ingress
   service:
     type: LoadBalancer
+    port: 443                        # public HTTPS port (containerPort: 8443 = port in the pod)
     # AWS: without this annotation Kubernetes creates a Classic ELB, which hides the client IP.
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    proxyProtocol: false             # true = the HTTPS port also accepts PROXY headers from proxyProtocol.trustedIPs
   autoscaling:
     enabled: false
     minReplicas: 2
@@ -193,6 +228,7 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 | `route.rule` | Traefik router rule, e.g. ``Host(`api.example.com`)`` |
 | `upstream.*` | Host, port, scheme, CA Secret, optional client certificate Secret for mTLS |
 | `proxy.trustedIPs` | Source ranges of your load balancer. Without this the WAF sees the LB as the client |
+| `proxy.service.port` / `proxy.service.containerPort` | Public HTTPS port on the Service (`443`) and the port the proxy listens on in the pod (`8443`, `>= 1024`) |
 | `proxy.replicas` / `proxy.autoscaling` | Proxy scaling |
 | `crowdsec.appsec.replicas` | AppSec scaling |
 | `crowdsec.lapi.persistentVolume.{data,config}.storageClassName` / `.size` | StorageClass and size of the LAPI volumes. Empty class = cluster default; set it if the cluster has no default class |
@@ -200,6 +236,7 @@ Minimum required: `tls.secretName` and `upstream.host`. Important settings:
 | `crowdsec.agent.enabled` | `false` (default): WAF rules only. `true`: behavioral detection from the proxy access logs. See [Behavioral detection (agent)](#behavioral-detection-agent) |
 | `capi.enabled` | `false` (default): standalone, no traffic to CrowdSec servers. `true`: register with the CrowdSec Central API. See [Central API (CAPI)](#central-api-capi) |
 | `tcpPassthrough.ports` | Extra public ports forwarded as raw TCP to their own upstream, not inspected by the WAF. See [Raw TCP passthrough](#raw-tcp-passthrough) |
+| `proxy.service.proxyProtocol`, `tcpPassthrough.ports[].proxyProtocol`, `proxyProtocol.trustedIPs` | Ports that also take the client address from a PROXY header, for example behind Cloudflare Spectrum. See [PROXY protocol (Cloudflare Spectrum)](#proxy-protocol-cloudflare-spectrum) |
 | `crs.*` | CRS paranoia level, anomaly threshold, disabled rule IDs, extra SecLang |
 
 ### TLS protocols, ciphers and post-quantum key exchange
@@ -252,7 +289,7 @@ handshake, so they are less urgent than key exchange.
 
 **Scope:**
 
-- These settings apply to client connections on port 443. TLS 1.0 and 1.1 are not allowed. RC4, 3DES and unknown suite or group
+- These settings apply to client connections on the HTTPS port (`proxy.service.port`, default 443). TLS 1.0 and 1.1 are not allowed. RC4, 3DES and unknown suite or group
   names are rejected by `helm install`.
 - The hop to the upstream (`upstream.scheme: https`) uses Go's client defaults, which also offer X25519MLKEM768 first. It's
   used if the upstream supports it.
@@ -358,7 +395,7 @@ for the TLS error, most often `x509: certificate is valid for ...` (wrong `serve
 ## 5. Install
 
 ```sh
-helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.1 \
+helm install waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.3.0 \
   -n waf -f my-values.yaml
 kubectl -n waf get pods -w
 ```
@@ -435,7 +472,7 @@ In `block` mode the attack requests return `403`.
 3. Switch:
 
    ```sh
-   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.2.1 \
+   helm upgrade waf oci://harbor.monitor.c8y.io/charts/crowdsec-waf --version 0.3.0 \
      -n waf -f my-values.yaml --set waf.mode=block
    kubectl -n waf rollout restart deploy/waf-appsec
    ```
@@ -552,13 +589,14 @@ Things to know:
 
 ## Raw TCP passthrough
 
-The proxy can expose extra ports next to 443 and forward them as plain TCP to an upstream of your choice. Use this for
+The proxy can expose extra ports next to the HTTPS port and forward them as plain TCP to an upstream of your choice. Use this for
 protocols other than HTTP, for example MQTT on 1883 and 8883. The bytes are passed through unchanged:
 
 - **No WAF and no CrowdSec.** Traffic on these ports is not inspected, and CrowdSec IP decisions do not apply to it.
 - **No protocol handling.** The proxy does not terminate TLS or parse anything. On a TLS port (for example 8883) the TLS
   session, including client certificates, runs between the client and the upstream. The proxy needs no certificate for it.
-- **Client IP.** The upstream sees the proxy pod as the source address, not the client.
+- **Client IP.** The upstream sees the proxy pod as the source address, not the client, unless the upstream accepts a PROXY
+  header (`upstream.proxyProtocol`). See [PROXY protocol (Cloudflare Spectrum)](#proxy-protocol-cloudflare-spectrum).
 
 ```yaml
 tcpPassthrough:
@@ -584,10 +622,20 @@ tcpPassthrough:
 | `tcpPassthrough.ports[].containerPort` | `port` | Port the proxy listens on. Must be `>= 1024` (the proxy runs as non-root): set it when `port` is below 1024 |
 | `tcpPassthrough.ports[].upstream.host` | required | DNS name of the upstream, e.g. `<service>.<namespace>.svc.cluster.local` |
 | `tcpPassthrough.ports[].upstream.port` | `port` | Port of the upstream |
+| `tcpPassthrough.ports[].upstream.proxyProtocol.version` | empty | `1` or `2`: send a PROXY header with the client address to the upstream |
+| `tcpPassthrough.ports[].proxyProtocol` | `false` | Accept a PROXY header on this port from `proxyProtocol.trustedIPs` |
 | `tcpPassthrough.timeouts.read` / `.write` | `0s` | Timeouts on the TCP entry points. `0s` keeps idle long-lived connections open |
 
-All ports share the proxy Service and its load balancer, so clients use the same host name with a different port.
-On AWS, the NLB gets one listener per port; open the ports in any security group or firewall in front.
+**Exposure.** All ports share the proxy Service, so with `proxy.service.type: LoadBalancer` the cloud load balancer gets one
+listener per port and clients use the same host name with a different port. On AWS, the NLB gets one listener and target group
+per port, forwarding the public `port` to the entry's `containerPort`. `helm upgrade` adds or removes listeners as entries change.
+
+- With the default `ClusterIP`, nothing outside the cluster can reach the ports.
+- An ingress controller in front of a `ClusterIP` Service forwards HTTP and HTTPS only. The passthrough ports need their own TCP
+  forwarding in that controller, which the chart doesn't configure.
+- Open every port in the security groups and firewalls in front, and check the node security groups after the first `helm upgrade`.
+- Behind Cloudflare Spectrum, each port needs its own Spectrum application (see
+  [PROXY protocol (Cloudflare Spectrum)](#proxy-protocol-cloudflare-spectrum)).
 
 Things to know:
 
@@ -599,6 +647,90 @@ Things to know:
   (`entrypoint="tcp-<name>"`).
 - **Check** from inside the cluster that the upstream is reachable, for example
   `kubectl -n waf run nc --rm -it --image=busybox --restart=Never -- nc -zv mqtt.my-namespace.svc.cluster.local 1883`.
+
+## PROXY protocol (Cloudflare Spectrum)
+
+A TCP proxy in front of the WAF, such as Cloudflare Spectrum, opens its own connections, so the WAF would see the proxy's
+address as the client. With PROXY protocol the TCP proxy sends the client address in a header at the start of each connection.
+PROXY protocol is switched on per port: on the HTTPS port (`proxy.service.port`, default 443) with `proxy.service.proxyProtocol`,
+and on a TCP passthrough port with `tcpPassthrough.ports[].proxyProtocol`. Direct clients and the TCP proxy use the same port: Traefik reads the header only from
+`proxyProtocol.trustedIPs` and handles every other connection as before. It accepts PROXY protocol v1 and v2.
+
+```yaml
+proxyProtocol:
+  trustedIPs: [173.245.48.0/20, 103.21.244.0/22, ...]   # Cloudflare ranges, see examples/values-example.yaml
+
+proxy:
+  service:
+    proxyProtocol: true          # HTTPS port: header from trustedIPs, direct clients as before
+
+tcpPassthrough:
+  ports:
+    - name: mqtt
+      port: 1883
+      proxyProtocol: true        # 1883: header from trustedIPs, direct clients as before
+      upstream:
+        host: mqtt.my-namespace.svc.cluster.local
+        port: 1883
+        proxyProtocol: {version: 2}   # optional: send the client address on to the upstream
+```
+
+| Value | Default | Meaning |
+|---|---|---|
+| `proxyProtocol.trustedIPs` | empty | Source addresses (IP or CIDR) whose PROXY header is used. Required when a port has PROXY protocol on |
+| `proxy.service.proxyProtocol` | `false` | Accept a PROXY header on the HTTPS port |
+| `tcpPassthrough.ports[].proxyProtocol` | `false` | Accept a PROXY header on this TCP port |
+| `tcpPassthrough.ports[].upstream.proxyProtocol.version` | empty | `1` or `2`: send a PROXY header to the TCP upstream |
+
+**Where the client address ends up**
+
+| Traffic | Client address |
+|---|---|
+| HTTPS with a PROXY header | Used by the WAF, CrowdSec decisions, the agent and the access log, as for direct clients. The upstream gets it in `X-Forwarded-For` and `X-Real-Ip` |
+| TCP with a PROXY header, without `upstream.proxyProtocol` | Header is removed; the upstream sees the proxy pod as the source |
+| TCP with `upstream.proxyProtocol` | The proxy sends its own PROXY header with the client address, so the upstream can use it, for example for hashing. This applies to every connection on the port: without an incoming header the address is the TCP source. The upstream port must expect the header on every connection |
+
+The HTTPS upstream (`upstream.*`) cannot receive a PROXY header: Traefik sends PROXY protocol only to TCP upstreams. It gets the
+client address in `X-Forwarded-For` and `X-Real-Ip`, and the chart refuses `upstream.proxyProtocol`. An upstream that needs the
+header can be put behind a TCP passthrough port with `upstream.proxyProtocol`, without WAF inspection.
+
+CrowdSec decisions still don't apply to TCP passthrough traffic.
+
+**Trusted sources.** Whoever can send a PROXY header can choose the client address, which would let them get around bans or get other
+addresses banned. `trustedIPs` must therefore list only the TCP proxy's addresses. The chart refuses `0.0.0.0/0` and `::/0`.
+
+- The list is matched against the TCP source address the proxy sees. Behind the recommended NLB, which keeps the source address
+  (see [Client IP behind a load balancer](#client-ip-behind-a-load-balancer)), that is the Cloudflare address. If the load balancer
+  replaces the source address, the PROXY header cannot be trusted safely.
+- From other sources the header is not read. On the HTTPS port the TLS handshake then fails; on a TCP port the header bytes are
+  forwarded as data. A connection without a header is handled with its own source address, so direct clients are not affected.
+- A trusted source may also connect without a header, for example a Cloudflare health check. It then appears as the client, as
+  without PROXY protocol.
+- Cloudflare publishes its ranges at `https://www.cloudflare.com/ips-v4` and `/ips-v6`. They rarely change, but your values do
+  not follow automatically.
+
+**Load balancer.** The PROXY header is part of the TCP stream, so the existing Service and its NLB carry it unchanged. Don't set
+`service.beta.kubernetes.io/aws-load-balancer-proxy-protocol`: the NLB would add its own header in front of Spectrum's, so the proxy
+would see the Cloudflare address as the client, and ports without PROXY protocol would break. The chart refuses that combination.
+
+**Cloudflare Spectrum application** (one per port):
+
+- Protocol TCP, origin the proxy's load balancer hostname and the public port (the HTTPS port, 1883, ...), which must have PROXY
+  protocol on.
+- Proxy Protocol v1 or v2.
+- Edge TLS Termination off, so TLS runs end to end and clients get the proxy's certificate and TLS settings, including post-quantum
+  key exchange.
+- Spectrum applications of type HTTP/HTTPS go through Cloudflare's HTTP pipeline and pass the client address in headers, not in a
+  PROXY header. Use the TCP type with this setup. Arbitrary TCP ports need a Cloudflare Enterprise plan.
+
+**Check:**
+
+```sh
+# The access log shows the Spectrum client addresses, not Cloudflare's
+kubectl -n waf logs deploy/<release>-crowdsec-waf-proxy | tail
+# Without Spectrum, with curl 8.2+ from an address in trustedIPs (for example via port-forward with 127.0.0.1/32 trusted):
+curl -k --haproxy-protocol --haproxy-clientip 203.0.113.10 https://<host>/
+```
 
 ## Operations
 
@@ -638,6 +770,8 @@ kubectl delete namespace waf   # also removes the Secrets created above
 | Everything allowed in block mode | `kubectl -n waf rollout restart deploy/waf-appsec`; confirm `waf.mode=block` was applied: `helm get values waf -n waf` |
 | All requests blocked with 403 or 5xx | AppSec unreachable with `waf.failOpen=false`: `kubectl -n waf get pods`. Set `waf.mode=detect` to stop blocking |
 | Client IP in logs is the load balancer or a node IP (for example `192.168.x.x`) | See [Client IP behind a load balancer](#client-ip-behind-a-load-balancer) |
+| Client IP in logs is a Cloudflare address | The port has PROXY protocol off, Proxy Protocol is off in the Spectrum application, or the source is not in `proxyProtocol.trustedIPs` |
+| TLS errors or `400` with Spectrum | The header arrives on a port with PROXY protocol off, or from a source that is not trusted. Check the port's `proxyProtocol` flag and `proxyProtocol.trustedIPs` |
 | Agent pods `Pending` or rejected | The agent reads node log files through hostPath: the namespace must allow it (Pod Security `privileged` or `baseline`), and nodes with taints need `crowdsec.agent.tolerations` |
 | Agent sees no proxy logs | `kubectl -n waf exec ds/waf-agent -- cscli metrics show acquisition` shows no file for the proxy: check `crowdsec.container_runtime` and `crowdsec.agent.acquisition` |
 | `cscli capi status` fails with `capi.enabled=true` | Restart the LAPI after the upgrade; check its logs for the registration and that the pod can reach CrowdSec over HTTPS |
@@ -655,5 +789,9 @@ make test-clean    # delete the kind cluster
 in detect mode, then checks: clean requests pass, SQL injection, path traversal and a custom `/debug` rule are allowed but
 raise alerts, a WebSocket upgrade returns `101`, the LAPI has no CAPI client (standalone), the agent parses the proxy access logs, and the proxy negotiates X25519MLKEM768 (needs OpenSSL 3.5+ locally, otherwise skipped) and still accepts classical X25519. It then upgrades to block mode and checks that the attacks and the custom
 rule return `403` while clean requests and the WebSocket upgrade still succeed. Finally it sends the same attacks as plain
-HTTP over a raw TCP passthrough port (2883, forwarded to the echo backend) and checks that they are not blocked. On failure it prints proxy and AppSec logs.
+HTTP over a raw TCP passthrough port (2883, forwarded to the echo backend) and checks that they are not blocked. With curl 8.2+
+it also checks PROXY protocol: the client address from the header on port 443 reaches the access log and the upstream, 443 still
+answers requests without a header, the TCP port 2884 removes the header, the TCP port 2883 (PROXY protocol off) forwards it as
+data, the TCP port 2885 sends the address on to its upstream, and in block mode a decision for the header's address returns `403`
+while other addresses pass. On failure it prints proxy and AppSec logs.
 The backend is plain HTTP, so TLS to the upstream (`upstream.scheme=https`) is not covered.

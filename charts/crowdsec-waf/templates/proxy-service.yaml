@@ -21,10 +21,10 @@ spec:
     - name: https
       port: {{ .Values.proxy.service.port }}
       targetPort: websecure
-    {{- range .Values.tcpPassthrough.ports }}
-    - name: {{ .name }}
-      port: {{ .port }}
-      targetPort: {{ .name }}
+    {{- range $p := .Values.tcpPassthrough.ports }}
+    - name: {{ $p.name }}
+      port: {{ $p.port }}
+      targetPort: {{ $p.name }}
       protocol: TCP
     {{- end }}
 ---

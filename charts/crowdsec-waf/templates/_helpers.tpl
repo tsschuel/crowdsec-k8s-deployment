@@ -55,7 +55,8 @@ app.kubernetes.io/component: waf-proxy
 {{- if not (has .Values.waf.mode (list "detect" "block")) }}{{ fail "waf.mode must be 'detect' or 'block'" }}{{ end }}
 {{- required "tls.secretName is required (kubernetes.io/tls Secret for incoming TLS)" .Values.tls.secretName | quote | trunc 0 }}
 {{- required "upstream.host is required" .Values.upstream.host | quote | trunc 0 }}
-{{- include "crowdsec-waf.validateTcpPassthrough" . }}
+{{- include "crowdsec-waf.validatePorts" . }}
+{{- include "crowdsec-waf.validateProxyProtocol" . }}
 {{- include "crowdsec-waf.validateCapi" . }}
 {{- include "crowdsec-waf.validateAgent" . }}
 {{- include "crowdsec-waf.validateTls" . }}
@@ -127,11 +128,16 @@ app.kubernetes.io/component: waf-proxy
 {{- end }}
 {{- end }}
 
-{{/* Validate tcpPassthrough.ports: unique names and ports, no clash with the proxy's own ports. */}}
-{{- define "crowdsec-waf.validateTcpPassthrough" -}}
+{{/* Validate the HTTPS port and tcpPassthrough.ports. Names and ports must be unique and must not clash with the proxy's own ports. */}}
+{{- define "crowdsec-waf.validatePorts" -}}
 {{- $names := list "https" "websecure" "metrics" "ping" }}
-{{- $ports := list (.Values.proxy.service.port | int) }}
-{{- $containerPorts := list 8443 9100 8082 }}
+{{- $port := required "proxy.service.port is required" .Values.proxy.service.port | int }}
+{{- if or (lt $port 1) (gt $port 65535) }}{{ fail (printf "proxy.service.port %d must be between 1 and 65535" $port) }}{{ end }}
+{{- $ports := list $port }}
+{{- $cport := required "proxy.service.containerPort is required" .Values.proxy.service.containerPort | int }}
+{{- if or (lt $cport 1024) (gt $cport 65535) }}{{ fail (printf "proxy.service.containerPort %d must be between 1024 and 65535 (the proxy runs as non-root)" $cport) }}{{ end }}
+{{- if has $cport (list 9100 8082) }}{{ fail (printf "proxy.service.containerPort %d is used by the proxy's metrics (9100) or ping (8082) port" $cport) }}{{ end }}
+{{- $containerPorts := list $cport 9100 8082 }}
 {{- range $i, $p := .Values.tcpPassthrough.ports }}
 {{- $ctx := printf "tcpPassthrough.ports[%d]" $i }}
 {{- $name := required (printf "%s.name is required" $ctx) $p.name | toString }}
@@ -147,5 +153,68 @@ app.kubernetes.io/component: waf-proxy
 {{- $containerPorts = append $containerPorts $cport }}
 {{- if not $p.upstream }}{{ fail (printf "%s.upstream.host is required" $ctx) }}{{ end }}
 {{- required (printf "%s.upstream.host is required" $ctx) $p.upstream.host | quote | trunc 0 }}
+{{- with $p.upstream.proxyProtocol }}
+{{- if not (kindIs "map" .) }}{{ fail (printf "%s.upstream.proxyProtocol must be a map, e.g. {version: 2}" $ctx) }}{{ end }}
+{{- if not (has (toString (default 2 .version)) (list "1" "2")) }}{{ fail (printf "%s.upstream.proxyProtocol.version must be 1 or 2" $ctx) }}{{ end }}
 {{- end }}
+{{- if not (kindIs "bool" (default false $p.proxyProtocol)) }}{{ fail (printf "%s.proxyProtocol must be true or false" $ctx) }}{{ end }}
+{{- end }}
+{{- end }}
+
+{{/* True if any port expects a PROXY header. */}}
+{{- define "crowdsec-waf.proxyProtocolUsed" -}}
+{{- $used := .Values.proxy.service.proxyProtocol }}
+{{- range .Values.tcpPassthrough.ports }}{{ if eq (toString .proxyProtocol) "true" }}{{ $used = true }}{{ end }}{{ end }}
+{{- if $used }}true{{ end }}
+{{- end }}
+
+{{/* PROXY protocol: flags are bools, trusted sources are required, the load balancer must not add its own
+     header, and the HTTP upstream cannot receive one. */}}
+{{- define "crowdsec-waf.validateProxyProtocol" -}}
+{{- if not (kindIs "bool" (default false .Values.proxy.service.proxyProtocol)) }}{{ fail "proxy.service.proxyProtocol must be true or false" }}{{ end }}
+{{- if hasKey .Values.upstream "proxyProtocol" }}{{ fail "upstream.proxyProtocol is not supported: Traefik cannot send a PROXY header to an HTTP upstream. The upstream gets the client address in X-Forwarded-For and X-Real-Ip. Use tcpPassthrough.ports[].upstream.proxyProtocol for TCP upstreams" }}{{ end }}
+{{- if include "crowdsec-waf.proxyProtocolUsed" . }}
+{{- $trusted := .Values.proxyProtocol.trustedIPs }}
+{{- if not $trusted }}{{ fail "proxyProtocol.trustedIPs is required when a port has PROXY protocol switched on: list the source addresses of the TCP proxy in front (e.g. the Cloudflare ranges)" }}{{ end }}
+{{- range $trusted }}
+{{- $ip := toString . }}
+{{- if not (regexMatch "^[0-9a-fA-F:.]+(/[0-9]{1,3})?$" $ip) }}{{ fail (printf "proxyProtocol.trustedIPs: %q is not an IP address or CIDR" $ip) }}{{ end }}
+{{- if has $ip (list "0.0.0.0/0" "::/0") }}{{ fail (printf "proxyProtocol.trustedIPs: %q would let any client set its own address in a PROXY header and bypass CrowdSec decisions; list the TCP proxy's source ranges" $ip) }}{{ end }}
+{{- end }}
+{{- range $k, $v := .Values.proxy.service.annotations }}
+{{- if hasSuffix "/aws-load-balancer-proxy-protocol" $k }}{{ fail (printf "proxy.service.annotations: %s makes the load balancer add its own PROXY header, which cannot be combined with proxyProtocol (the proxy would see the load balancer as the client, and ports without PROXY protocol would break). Remove the annotation; the TCP proxy in front sends the header through the load balancer" $k) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* Entry point settings of websecure. */}}
+{{- define "crowdsec-waf.websecureEntryPoint" -}}
+transport:
+  respondingTimeouts:
+    readTimeout: {{ .Values.proxy.timeouts.read | quote }}
+    writeTimeout: {{ .Values.proxy.timeouts.write | quote }}
+    idleTimeout: {{ .Values.proxy.timeouts.idle | quote }}
+  lifeCycle:
+    requestAcceptGraceTimeout: {{ .Values.proxy.timeouts.requestAcceptGrace | quote }}
+    graceTimeOut: {{ .Values.proxy.timeouts.shutdownGrace | quote }}
+{{- with .Values.proxy.trustedIPs }}
+forwardedHeaders:
+  trustedIPs: {{ toJson . }}
+{{- end }}
+{{- end }}
+
+{{/* Entry point settings shared by the TCP passthrough entry points. */}}
+{{- define "crowdsec-waf.tcpEntryPoint" -}}
+transport:
+  respondingTimeouts:
+    readTimeout: {{ .Values.tcpPassthrough.timeouts.read | quote }}
+    writeTimeout: {{ .Values.tcpPassthrough.timeouts.write | quote }}
+  lifeCycle:
+    graceTimeOut: {{ .Values.proxy.timeouts.shutdownGrace | quote }}
+{{- end }}
+
+{{/* Accept PROXY headers (v1 and v2) from the trusted sources only. */}}
+{{- define "crowdsec-waf.proxyProtocolEntryPoint" -}}
+proxyProtocol:
+  trustedIPs: {{ toJson .Values.proxyProtocol.trustedIPs }}
 {{- end }}

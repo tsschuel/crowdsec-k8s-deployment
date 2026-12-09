@@ -1,4 +1,5 @@
 {{- $block := include "crowdsec-waf.isBlock" . }}
+{{- $tcpTransports := false }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -34,29 +35,20 @@ data:
         addServicesLabels: true
     entryPoints:
       websecure:
-        address: ":8443"
-        transport:
-          respondingTimeouts:
-            readTimeout: {{ .Values.proxy.timeouts.read | quote }}
-            writeTimeout: {{ .Values.proxy.timeouts.write | quote }}
-            idleTimeout: {{ .Values.proxy.timeouts.idle | quote }}
-          lifeCycle:
-            requestAcceptGraceTimeout: {{ .Values.proxy.timeouts.requestAcceptGrace | quote }}
-            graceTimeOut: {{ .Values.proxy.timeouts.shutdownGrace | quote }}
-        {{- with .Values.proxy.trustedIPs }}
-        forwardedHeaders:
-          trustedIPs: {{ toJson . }}
+        address: ":{{ .Values.proxy.service.containerPort | int }}"
+        {{- include "crowdsec-waf.websecureEntryPoint" . | nindent 8 }}
+        {{- if .Values.proxy.service.proxyProtocol }}
+        {{- include "crowdsec-waf.proxyProtocolEntryPoint" . | nindent 8 }}
         {{- end }}
-      {{- range .Values.tcpPassthrough.ports }}
+      {{- range $p := .Values.tcpPassthrough.ports }}
       # Raw TCP passthrough, no WAF.
-      tcp-{{ .name }}:
-        address: ":{{ default .port .containerPort }}"
-        transport:
-          respondingTimeouts:
-            readTimeout: {{ $.Values.tcpPassthrough.timeouts.read | quote }}
-            writeTimeout: {{ $.Values.tcpPassthrough.timeouts.write | quote }}
-          lifeCycle:
-            graceTimeOut: {{ $.Values.proxy.timeouts.shutdownGrace | quote }}
+      tcp-{{ $p.name }}:
+        address: ":{{ default $p.port $p.containerPort }}"
+        {{- include "crowdsec-waf.tcpEntryPoint" $ | nindent 8 }}
+        {{- if $p.proxyProtocol }}
+        # Traefik removes the PROXY header; the upstream only gets one if upstream.proxyProtocol is set.
+        {{- include "crowdsec-waf.proxyProtocolEntryPoint" $ | nindent 8 }}
+        {{- end }}
       {{- end }}
       metrics:
         address: ":9100"
@@ -136,9 +128,23 @@ data:
         {{- range . }}
         tcp-{{ .name }}:
           loadBalancer:
+            {{- if .upstream.proxyProtocol }}
+            serversTransport: tcp-{{ .name }}
+            {{- end }}
             servers:
               - address: "{{ .upstream.host }}:{{ default .port .upstream.port }}"
         {{- end }}
+      {{- range . }}
+      {{- if .upstream.proxyProtocol }}
+      {{- if not $tcpTransports }}{{ $tcpTransports = true }}
+      # Sends a PROXY header with the client address to the upstream.
+      serversTransports:
+      {{- end }}
+        tcp-{{ .name }}:
+          proxyProtocol:
+            version: {{ default 2 .upstream.proxyProtocol.version | int }}
+      {{- end }}
+      {{- end }}
     {{- end }}
     tls:
       certificates:
